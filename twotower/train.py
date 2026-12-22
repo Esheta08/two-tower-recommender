@@ -15,7 +15,7 @@ import torch
 
 from .data import load_dataset
 from .evaluate import evaluate_model, evaluate_popularity
-from .model import TwoTowerModel, in_batch_softmax_loss
+from .model import HISTORY_ENCODERS, TwoTowerModel, in_batch_softmax_loss
 from .synthetic import make_synthetic
 
 
@@ -43,6 +43,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--id-dropout", type=float, default=0.1)
     p.add_argument("--temperature", type=float, default=0.05)
     p.add_argument("--max-hist", type=int, default=20)
+    p.add_argument(
+        "--history-encoder", choices=HISTORY_ENCODERS, default="transformer",
+        help="how the user tower summarises recent movies: average, GRU, or transformer",
+    )
     p.add_argument("--no-logq", action="store_true", help="disable the logQ popularity correction")
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
@@ -74,6 +78,7 @@ def main(argv=None) -> dict:
     config = dict(
         n_users=ds.n_users, n_items=ds.n_items, emb_dim=args.emb_dim, hidden=args.hidden,
         out_dim=args.out_dim, dropout=args.dropout, id_dropout=args.id_dropout, temperature=args.temperature,
+        history_encoder=args.history_encoder, max_hist=args.max_hist,
     )
     model = TwoTowerModel(**config)
     model.set_features(ds)
@@ -110,7 +115,7 @@ def main(argv=None) -> dict:
             steps += 1
         val = evaluate_model(model, ds.val, device)
         history.append({"epoch": epoch, "loss": total / max(steps, 1), **val})
-        print(f"epoch {epoch:2d}  loss={total / max(steps, 1):.4f}  val: {fmt(val)}  ({time.time() - t0:.1f}s)")
+        print(f"epoch {epoch:2d}  loss={total / max(steps, 1):.4f}  val: {fmt(val)}  ({time.time() - t0:.1f}s)", flush=True)
         if val["recall@50"] > best_score:
             best_score = val["recall@50"]
             best_state = {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}

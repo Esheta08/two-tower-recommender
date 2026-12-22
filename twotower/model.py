@@ -4,6 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pack_padded_sequence
 
 from .data import AGE_CODES, GENRES, MAX_GENRES, N_OCCUPATIONS, N_YEAR_BUCKETS, Dataset
 
@@ -24,16 +25,84 @@ def masked_mean(emb: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     return (emb * mask).sum(1) / mask.sum(1).clamp(min=1.0)
 
 
-class UserTower(nn.Module):
-    """User id + demographics + mean of recently watched items -> user vector."""
+class MeanHistory(nn.Module):
+    """Order-free: the average of the history item embeddings."""
 
-    def __init__(self, n_users: int, n_items: int, emb_dim: int, hidden: list[int], out_dim: int, dropout: float):
+    def forward(self, emb: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        return masked_mean(emb, ids)
+
+
+class GRUHistory(nn.Module):
+    """Reads the history oldest-to-newest and returns the final hidden state."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.gru = nn.GRU(dim, dim, batch_first=True)
+
+    def forward(self, emb: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        lengths = (ids > 0).sum(1)
+        T = ids.shape[1]
+        # Histories are left-padded. Rotate each row so its items start at
+        # position 0, then pack so the GRU never steps over padding.
+        idx = (torch.arange(T, device=ids.device) + (T - lengths).unsqueeze(1)) % T
+        emb = emb.gather(1, idx.unsqueeze(-1).expand(-1, -1, emb.shape[-1]))
+        packed = pack_padded_sequence(emb, lengths.clamp(min=1).cpu(), batch_first=True, enforce_sorted=False)
+        _, h = self.gru(packed)
+        return h[-1] * (lengths > 0).unsqueeze(1).to(emb.dtype)  # empty history -> zeros
+
+
+class TransformerHistory(nn.Module):
+    """Self-attention over the history; returns the output at the newest item."""
+
+    def __init__(self, dim: int, max_hist: int, n_layers: int = 2, n_heads: int = 2, dropout: float = 0.1):
+        super().__init__()
+        # Position p in a left-padded window means "max_hist - p items ago", so
+        # these learn recency rather than absolute position in the user's life.
+        self.pos = nn.Embedding(max_hist, dim)
+        layer = nn.TransformerEncoderLayer(dim, n_heads, 2 * dim, dropout, batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+
+    def forward(self, emb: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        T = ids.shape[1]
+        pad = ids == 0
+        empty = pad.all(1)
+        pad = pad.clone()
+        pad[empty, -1] = False  # a fully masked row would give NaNs
+        h = self.encoder(emb + self.pos(torch.arange(T, device=ids.device)), src_key_padding_mask=pad)
+        return h[:, -1].masked_fill(empty.unsqueeze(1), 0.0)
+
+
+HISTORY_ENCODERS = ("mean", "gru", "transformer")
+
+
+class UserTower(nn.Module):
+    """User id + demographics + an encoding of recently watched items -> user vector."""
+
+    def __init__(
+        self,
+        n_users: int,
+        n_items: int,
+        emb_dim: int,
+        hidden: list[int],
+        out_dim: int,
+        dropout: float,
+        history_encoder: str = "mean",
+        max_hist: int = 20,
+    ):
         super().__init__()
         self.user_id = nn.Embedding(n_users + 1, emb_dim)
         self.gender = nn.Embedding(2, 8)
         self.age = nn.Embedding(len(AGE_CODES), 8)
         self.occ = nn.Embedding(N_OCCUPATIONS, 8)
         self.history = nn.Embedding(n_items + 1, emb_dim, padding_idx=0)
+        if history_encoder == "mean":
+            self.history_encoder = MeanHistory()
+        elif history_encoder == "gru":
+            self.history_encoder = GRUHistory(emb_dim)
+        elif history_encoder == "transformer":
+            self.history_encoder = TransformerHistory(emb_dim, max_hist, dropout=dropout)
+        else:
+            raise ValueError(f"history_encoder must be one of {HISTORY_ENCODERS}, got {history_encoder!r}")
         self.net = mlp(2 * emb_dim + 24, hidden, out_dim, dropout)
 
     def forward(self, user_ids, gender, age, occ, hist):
@@ -43,7 +112,7 @@ class UserTower(nn.Module):
                 self.gender(gender),
                 self.age(age),
                 self.occ(occ),
-                masked_mean(self.history(hist), hist),
+                self.history_encoder(self.history(hist), hist),
             ],
             dim=-1,
         )
@@ -88,11 +157,13 @@ class TwoTowerModel(nn.Module):
         dropout: float = 0.1,
         id_dropout: float = 0.1,
         temperature: float = 0.05,
+        history_encoder: str = "mean",
+        max_hist: int = 20,
     ):
         super().__init__()
         hidden = list(hidden or [256, 128])
         self.temperature = temperature
-        self.user_tower = UserTower(n_users, n_items, emb_dim, hidden, out_dim, dropout)
+        self.user_tower = UserTower(n_users, n_items, emb_dim, hidden, out_dim, dropout, history_encoder, max_hist)
         self.item_tower = ItemTower(n_items, emb_dim, hidden, out_dim, dropout, id_dropout)
         self.register_buffer("user_gender", torch.zeros(n_users + 1, dtype=torch.long))
         self.register_buffer("user_age", torch.zeros(n_users + 1, dtype=torch.long))

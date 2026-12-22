@@ -10,8 +10,8 @@ vectors have the highest dot product with the user's vector.
  gender  ─┤                               genres   ─┤  (mean of genre embeddings)
  age     ─┼─ concat → MLP → L2-norm → u   year     ─┴─ concat → MLP → L2-norm → v
  job     ─┤
- last 20 ─┘ (mean of item embeddings)
- movies
+ last 20 ─┘ (transformer over item embeddings;
+ movies     --history-encoder can also be gru or mean)
                         score(user, movie) = u · v / temperature
 ```
 
@@ -35,7 +35,7 @@ vectors have the highest dot product with the user's vector.
 | `twotower/recommend.py` | Command line tool: recommendations for a user, or movies similar to a movie |
 | `twotower/synthetic.py` | Writes a small synthetic dataset in MovieLens format, for tests |
 | `scripts/download_movielens.py` | Downloads MovieLens-1M (about 6 MB) from GroupLens |
-| `tests/test_pipeline.py` | End-to-end test: train, evaluate, recommend |
+| `tests/test_pipeline.py` | Encoder unit tests and end-to-end tests: train, evaluate, recommend |
 
 ## How it works
 
@@ -43,6 +43,14 @@ vectors have the highest dot product with the user's vector.
 target and the second-to-last is the validation target. Every earlier position
 becomes a training example: *(user, the 20 movies before it) → this movie*.
 Every rating counts as a positive interaction, whatever the star value.
+
+**History encoder.** The user tower turns the last 20 movies into one vector.
+Three options, set with `--history-encoder`:
+
+- `mean`: average of the movies' embeddings. Fast, but order is lost.
+- `gru`: reads the movies oldest to newest and keeps its final state.
+- `transformer` (default): 2 layers of self-attention with recency position
+  embeddings, read at the newest movie.
 
 **Loss.** In each batch of 1024 examples, every other row's movie serves as a
 negative (in-batch softmax). Popular movies appear as negatives far more often
@@ -63,10 +71,11 @@ runs. Its vector is matched against the index, and seen movies are filtered out.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q tests                      # synthetic data, ~3 s
+python -m pytest -q tests                      # synthetic data, ~20 s
 
 python scripts/download_movielens.py           # MovieLens-1M → data/ml-1m/
-python -m twotower.train                       # trains, prints val/test metrics
+python -m twotower.train                       # transformer encoder, ~1 h on a laptop CPU
+python -m twotower.train --history-encoder mean  # ~7 min, lower scores
 python -m twotower.recommend --user 42
 python -m twotower.recommend --similar-to "Toy Story"
 ```
@@ -74,7 +83,7 @@ python -m twotower.recommend --similar-to "Toy Story"
 No download? `python -m twotower.train --synthetic` runs the whole pipeline on generated data.
 
 Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
-`--id-dropout`, and `--no-logq` (to measure what the correction is worth).
+`--id-dropout`, `--history-encoder`, and `--no-logq` (to measure what the correction is worth).
 
 ## Results
 
@@ -89,40 +98,51 @@ Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
 ### MovieLens-1M
 
 6,040 users, 3,883 movies, 988k training examples. Test set = each user's last
-movie, ranked against every movie they haven't rated. 20 epochs, about 15–25 s
-per epoch on a laptop CPU.
+movie, ranked against every movie they haven't rated. 20 epochs unless noted.
+Epoch times were measured with two runs sharing a laptop CPU.
 
-| Model | Recall@10 | Recall@50 | Recall@100 | NDCG@10 | MRR |
-|---|---|---|---|---|---|
-| Popularity | 0.035 | 0.129 | 0.213 | 0.017 | 0.019 |
-| Two-tower, no logQ (20 epochs) | 0.111 | 0.313 | 0.425 | 0.056 | 0.052 |
-| Two-tower (8 epochs) | 0.169 | 0.398 | — | 0.088 | 0.078 |
-| **Two-tower (20 epochs, default)** | **0.188** | **0.432** | **0.550** | **0.100** | **0.088** |
+| Model | Recall@10 | Recall@50 | Recall@100 | NDCG@10 | MRR | Time / epoch |
+|---|---|---|---|---|---|---|
+| Popularity | 0.035 | 0.129 | 0.213 | 0.017 | 0.019 | — |
+| Mean history, no logQ | 0.111 | 0.313 | 0.425 | 0.056 | 0.052 | ~20 s |
+| Mean history (8 epochs) | 0.169 | 0.398 | — | 0.088 | 0.078 | ~15 s |
+| Mean history | 0.188 | 0.432 | 0.550 | 0.100 | 0.088 | ~20 s |
+| GRU history | 0.270 | 0.529 | 0.639 | 0.156 | 0.136 | ~1¾ min |
+| **Transformer history (default)** | **0.296** | **0.551** | **0.653** | **0.170** | **0.146** | ~3–4 min |
 
-- Against popularity, the model finds the user's real next movie in its top 10 about **5.3× as often**.
-- The logQ correction is worth a lot. Without it, popular movies are pushed down too hard, and Recall@10 drops from 0.188 to 0.111.
-- Validation scores were still rising slowly at epoch 20, so longer training may help a little.
+- **Order matters.** Reading the history as a sequence instead of an average
+  raises Recall@10 by 44% (GRU) and 57% (transformer). The movies a user
+  watched most recently say the most about what comes next.
+- The transformer finds the user's real next movie in its top 10 about **8× as often** as popularity.
+- The cost is training time: about 10× slower per epoch than the average.
+  Serving is still one user-tower pass plus a vector lookup.
+- The logQ correction is worth a lot. Without it, popular movies are pushed
+  down too hard, and the mean model's Recall@10 drops from 0.188 to 0.111.
 
 Sample output:
 
 ```
 $ python -m twotower.recommend --user 1
 Most recent: Pocahontas, Mulan, Hercules, A Bug's Life, Antz
-Top 5: The Little Mermaid, The Lion King, The Rescuers Down Under,
-       Alice in Wonderland, 101 Dalmatians
+Top 5: Anastasia, The Prince of Egypt, Aladdin and the King of Thieves,
+       Beavis and Butt-head Do America, The Lion King
+
+$ python -m twotower.recommend --user 42
+Most recent: Fletch, The Man with Two Brains, Scrooged, Sixteen Candles, Gremlins
+Top 5: Crocodile Dundee, Mr. Mom, Little Shop of Horrors, Night Shift, Pretty in Pink
 
 $ python -m twotower.recommend --similar-to "Alien ("
-2001: A Space Odyssey, A Clockwork Orange, Aliens, The Terminator, Jaws, ...
+A Clockwork Orange, Aliens, Jaws, The Terminator, Psycho, ...
 ```
 
 Similar-movie results reflect who watches what together, not genre alone.
 For example, The Godfather's nearest neighbours are other widely loved
-classics (Star Wars, Casablanca, The Godfather Part II) rather than other crime films.
+classics (Star Wars, The Shawshank Redemption, Schindler's List) rather than other crime films.
 
 ## Next steps
 
 - **Ranking stage:** rerank the top 200 candidates with a heavier model that can cross user and item features.
-- **Better history encoder:** replace the mean of history embeddings with a GRU or a small transformer, so order matters.
+- **Longer history:** try `--max-hist 50`; the transformer may use more context well.
 - **Title text:** add a sentence-embedding of the title or plot to the item tower.
 - **Hard negatives:** add movies a user was shown but skipped, or high-scoring wrong movies.
 - **Scale:** use `faiss.IndexHNSWFlat` and recompute item vectors on a schedule.
