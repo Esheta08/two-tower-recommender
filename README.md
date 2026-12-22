@@ -32,10 +32,13 @@ vectors have the highest dot product with the user's vector.
 | `twotower/train.py` | Training loop. Keeps the best epoch on validation Recall@50 and writes test metrics |
 | `twotower/evaluate.py` | Recall@K, NDCG@K, MRR over the full catalogue, plus the popularity baseline |
 | `twotower/index.py` | Nearest-neighbour search over item vectors (FAISS if installed, else NumPy) |
-| `twotower/recommend.py` | Command line tool: recommendations for a user, or movies similar to a movie |
+| `twotower/recommend.py` | `Recommender` class and command line tool: recommendations for a user, a hand-made history, or similar movies |
+| `twotower/app.py` | Demo web app and JSON API (standard library only) |
+| `twotower/static/index.html` | The demo page: plain HTML, CSS and JavaScript, no outside libraries |
 | `twotower/synthetic.py` | Writes a small synthetic dataset in MovieLens format, for tests |
 | `scripts/download_movielens.py` | Downloads MovieLens-1M (about 6 MB) from GroupLens |
 | `tests/test_pipeline.py` | Encoder unit tests and end-to-end tests: train, evaluate, recommend |
+| `tests/test_app.py` | Demo API tests, including a real HTTP round trip |
 
 ## How it works
 
@@ -66,6 +69,35 @@ sampled negatives are used, so these numbers are harder to inflate than the
 **Serving.** After training, `train.py` runs every movie through the item tower
 and saves `artifacts/item_vectors.npy`. At request time only the user tower
 runs. Its vector is matched against the index, and seen movies are filtered out.
+
+## Demo
+
+```bash
+python -m twotower.app        # then open http://localhost:8000
+```
+
+Needs a trained model in `artifacts/`. Three modes:
+
+- **A MovieLens user:** pick a user (or a random one) and see their latest
+  movies next to the model's recommendations.
+- **Your own history:** search and add movies you like, in order, or load a
+  preset (Disney animation, film noir, classic horror, sci-fi, '80s comedy).
+  The two-tower model's list is shown next to a simple baseline that averages
+  the picked movies' vectors.
+- **Similar movies:** nearest neighbours of any movie in item-vector space.
+  Clicking any movie title opens this view.
+
+The same server answers JSON: `/api/user/42`, `/api/similar/1`,
+`/api/search?q=matrix` and `POST /api/recommend {"items": [...]}`. See the
+docstring in `twotower/app.py`.
+
+**What the demo shows about the model.** With 6 or more picks the user tower
+gives personal results: eight noir classics lead to *The Manchurian Candidate*,
+*L.A. Confidential* and *Strangers on a Train*. With only 3–4 picks it falls
+back to blockbusters such as *Star Wars*, because it was trained only on users
+with 20 or more ratings. The vector-average baseline copes better with very
+short lists. A hand-made history uses a "typical" user: the average user
+embedding and the most common demographics.
 
 ## Run it
 
@@ -152,6 +184,10 @@ For example, The Godfather's nearest neighbours are other widely loved
 classics (Star Wars, The Shawshank Redemption, Schindler's List) rather than other crime films.
 
 ## Next steps
+
+- **New users with few movies:** train on randomly shortened histories (and
+  with the user-id embedding dropped some of the time), so the user tower
+  learns to work from 2–5 movies.
 
 - **Ranking stage:** rerank the top 200 candidates with a heavier model that can cross user and item features.
 - **Longer history:** try `--max-hist 50`; the transformer may use more context well.

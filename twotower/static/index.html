@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two-Tower Movie Recommender</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --line: #e4e4e0;
+    --accent: #4f46e5; --accent-soft: #eef0ff; --bar: #c7cbff; --warn-bg: #fff7e6; --warn-line: #f2d49b;
+    --tag: #f0f0ec; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 4px 16px rgba(0,0,0,.04);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141416; --panel: #1c1c1f; --text: #ececee; --muted: #9a9aa2; --line: #2e2e33;
+      --accent: #8b85ff; --accent-soft: #25233f; --bar: #3d3a73; --warn-bg: #2d2617; --warn-line: #5e4a22;
+      --tag: #2a2a2e; --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -.01em; }
+  .lede { color: var(--muted); margin: 0 0 14px; max-width: 760px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+          font-size: 13px; color: var(--muted); }
+  .stat b { color: var(--text); font-weight: 600; }
+
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 20px; overflow-x: auto; }
+  .tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 10px 14px; margin-bottom: -1px;
+         font: inherit; font-weight: 500; color: var(--muted); cursor: pointer; white-space: nowrap; }
+  .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab:hover { color: var(--text); }
+  [role="tabpanel"][hidden] { display: none; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  input[type="number"], input[type="search"] {
+    font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; outline: none; }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  input[type="number"] { width: 110px; }
+  button.btn { font: inherit; font-weight: 500; border-radius: 8px; padding: 8px 14px; cursor: pointer;
+               border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn:hover { filter: brightness(.97); }
+  button.chip { font: inherit; font-size: 13px; border-radius: 999px; padding: 4px 11px; cursor: pointer;
+                border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  button.chip:hover { border-color: var(--accent); color: var(--accent); }
+  .label { font-size: 13px; color: var(--muted); }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 16px 8px;
+          box-shadow: var(--shadow); min-width: 0; }
+  .card h2 { font-size: 15px; margin: 0 0 2px; }
+  .card .sub { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+
+  ol.movies { list-style: none; margin: 0; padding: 0; }
+  ol.movies li { display: grid; grid-template-columns: 26px 1fr auto; gap: 8px; align-items: center;
+                 padding: 8px 0; border-top: 1px solid var(--line); }
+  ol.movies li:first-child { border-top: none; }
+  .rank { color: var(--muted); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
+  .title { font-weight: 500; overflow-wrap: anywhere; }
+  .title button { all: unset; cursor: pointer; }
+  .title button:hover { color: var(--accent); text-decoration: underline; }
+  .title button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+  .year { color: var(--muted); font-weight: 400; }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+  .tag { background: var(--tag); color: var(--muted); border-radius: 4px; padding: 0 6px; font-size: 12px; }
+  .side { display: flex; align-items: center; gap: 6px; }
+  .score { width: 92px; display: grid; gap: 2px; justify-items: end; }
+  .score span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar { width: 92px; height: 5px; background: var(--tag); border-radius: 3px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); opacity: .75; }
+  .add { border: 1px solid var(--line); background: var(--panel); color: var(--muted); width: 26px; height: 26px;
+         border-radius: 6px; cursor: pointer; font-size: 16px; line-height: 1; }
+  .add:hover { color: var(--accent); border-color: var(--accent); }
+
+  .search { position: relative; flex: 1 1 320px; max-width: 460px; }
+  .search input { width: 100%; }
+  .dropdown { position: absolute; z-index: 10; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px;
+              list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+              box-shadow: 0 8px 28px rgba(0,0,0,.14); max-height: 340px; overflow-y: auto; }
+  .dropdown li { padding: 7px 10px; border-radius: 6px; cursor: pointer; }
+  .dropdown li[aria-selected="true"], .dropdown li:hover { background: var(--accent-soft); }
+  .dropdown .meta { font-size: 12px; color: var(--muted); }
+
+  .picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 34px; margin-bottom: 14px; }
+  .pick { display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft); color: var(--text);
+          border-radius: 999px; padding: 4px 6px 4px 11px; font-size: 13px; }
+  .pick button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 15px; padding: 0 3px; }
+  .pick button:hover { color: var(--text); }
+  .arrow { color: var(--muted); font-size: 12px; }
+
+  .note { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 10px; padding: 10px 12px;
+          font-size: 14px; margin-bottom: 14px; }
+  .empty { color: var(--muted); font-size: 14px; padding: 12px 0 16px; }
+  .error { color: #c0392b; }
+  .hero { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 12px; }
+  footer { margin-top: 36px; font-size: 13px; color: var(--muted); }
+  code { background: var(--tag); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Two-Tower Movie Recommender</h1>
+  <p class="lede">A user tower turns someone's recent movies into a vector; an item tower does the same for every movie.
+    Recommendations are the movies whose vectors point the same way. Trained on MovieLens-1M.</p>
+  <div class="stats" id="stats"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" id="tab-user" aria-controls="panel-user" aria-selected="true">A MovieLens user</button>
+    <button class="tab" role="tab" id="tab-own" aria-controls="panel-own" aria-selected="false">Your own history</button>
+    <button class="tab" role="tab" id="tab-similar" aria-controls="panel-similar" aria-selected="false">Similar movies</button>
+  </div>
+
+  <!-- 1. Existing user -->
+  <section role="tabpanel" id="panel-user" aria-labelledby="tab-user">
+    <form class="controls" id="user-form">
+      <label class="label" for="user-id">User</label>
+      <input type="number" id="user-id" min="1" value="42">
+      <button class="btn primary" type="submit">Recommend</button>
+      <button class="btn" type="button" id="random-user">Random user</button>
+    </form>
+    <div class="grid">
+      <div class="card">
+        <h2>Watched recently</h2>
+        <p class="sub" id="user-sub">Most recent first. The model reads these in order.</p>
+        <ol class="movies" id="user-recent"></ol>
+      </div>
+      <div class="card">
+        <h2>Recommended next</h2>
+        <p class="sub">Unseen movies closest to the user's vector.</p>
+        <ol class="movies" id="user-recs"></ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Hand-made history -->
+  <section role="tabpanel" id="panel-own" aria-labelledby="tab-own" hidden>
+    <div class="controls">
+      <div class="search">
+        <input type="search" id="own-search" placeholder="Add a movie you like…" autocomplete="off"
+               role="combobox" aria-expanded="false" aria-controls="own-dropdown" aria-autocomplete="list">
+        <ul class="dropdown" id="own-dropdown" role="listbox" hidden></ul>
+      </div>
+      <button class="btn" type="button" id="own-clear">Clear</button>
+    </div>
+    <div class="controls">
+      <span class="label">Try:</span>
+      <button class="chip" data-preset="disney">Disney animation</button>
+      <button class="chip" data-preset="noir">Film noir</button>
+      <button class="chip" data-preset="horror">Classic horror</button>
+      <button class="chip" data-preset="scifi">Sci-fi</button>
+      <button class="chip" data-preset="comedy">'80s comedy</button>
+    </div>
+    <div class="label" id="picks-label">Your picks, oldest → newest:</div>
+    <div class="picks" id="picks"></div>
+    <div class="note" id="short-note" hidden>
+      With fewer than 6 movies, the two-tower model leans towards popular films: it was trained on users with
+      20 or more ratings. The “Closest to your picks” list, which just averages the movie vectors, copes better with short lists.
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>Two-tower model</h2>
+        <p class="sub">User tower reads your picks in order (latest counts most).</p>
+        <ol class="movies" id="own-recs"></ol>
+      </div>
+      <div class="card">
+        <h2>Closest to your picks</h2>
+        <p class="sub">Baseline: average of your picks' movie vectors. Ignores order.</p>
+        <ol class="movies" id="own-closest"></ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Similar movies -->
+  <section role="tabpanel" id="panel-similar" aria-labelledby="tab-similar" hidden>
+    <div class="controls">
+      <div class="search">
+        <input type="search" id="sim-search" placeholder="Find a movie…" autocomplete="off"
+               role="combobox" aria-expanded="false" aria-controls="sim-dropdown" aria-autocomplete="list">
+        <ul class="dropdown" id="sim-dropdown" role="listbox" hidden></ul>
+      </div>
+    </div>
+    <div class="card">
+      <div class="hero" id="sim-hero"></div>
+      <p class="sub">Nearest movies in item-vector space. Similarity comes from who watches what together, not genre alone.</p>
+      <ol class="movies" id="sim-list"></ol>
+    </div>
+  </section>
+
+  <footer>Scores are cosine similarity between vectors. Click a movie title to see movies similar to it.
+    API: <code>/api/info</code>, <code>/api/user/42</code>, <code>/api/similar/1</code>, <code>POST /api/recommend</code>.</footer>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  for (const k of kids) if (k != null) n.append(k);
+  return n;
+};
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
+                                         body: JSON.stringify(body) } : {});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+/* ---------- rendering ---------- */
+
+function movieTitle(m) {
+  const a = el("button", { type: "button", textContent: m.title, ariaLabel: `${m.title}: show similar movies` });
+  a.addEventListener("click", () => showSimilar(m));
+  return el("div", { className: "title" }, a, m.year ? el("span", { className: "year", textContent: ` (${m.year})` }) : null);
+}
+
+function renderMovies(list, movies, { numbered = true, onAdd = null, maxScore = null } = {}) {
+  list.replaceChildren();
+  if (!movies.length) { list.append(el("li", { className: "empty", textContent: "Nothing to show yet." })); return; }
+  const top = maxScore ?? Math.max(...movies.map((m) => m.score ?? 0));
+  movies.forEach((m, i) => {
+    const tags = el("div", { className: "tags" }, ...m.genres.map((g) => el("span", { className: "tag", textContent: g })),
+                    el("span", { className: "tag", textContent: `${m.ratings.toLocaleString()} ratings` }));
+    const side = el("div", { className: "side" });
+    if (m.score != null) {
+      const pct = top > 0 ? Math.max(4, Math.min(100, (m.score / top) * 100)) : 0;
+      side.append(el("div", { className: "score" }, el("span", { textContent: m.score.toFixed(3) }),
+                     el("div", { className: "bar" }, el("i", { style: `width:${pct}%` }))));
+    }
+    if (onAdd) {
+      const b = el("button", { className: "add", textContent: "+", title: "Add to your picks", ariaLabel: `Add ${m.title}` });
+      b.addEventListener("click", () => onAdd(m));
+      side.append(b);
+    }
+    list.append(el("li", {}, el("span", { className: "rank", textContent: numbered ? i + 1 : "" }),
+                   el("div", {}, movieTitle(m), tags), side));
+  });
+}
+
+function showError(list, err) {
+  list.replaceChildren(el("li", { className: "empty error", textContent: err.message }));
+}
+
+/* ---------- tabs ---------- */
+
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+function selectTab(tab) {
+  for (const t of tabs) {
+    const on = t === tab;
+    t.setAttribute("aria-selected", on);
+    $(t.getAttribute("aria-controls")).hidden = !on;
+  }
+  tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+tabs.forEach((t) => t.addEventListener("click", () => selectTab(t)));
+
+/* ---------- search box with keyboard support ---------- */
+
+function makeSearch(input, dropdown, onPick) {
+  let results = [], active = -1, timer = null, seq = 0;
+  const close = () => { dropdown.hidden = true; input.setAttribute("aria-expanded", "false"); active = -1; };
+  const draw = () => {
+    dropdown.replaceChildren(...results.map((m, i) => {
+      const li = el("li", { role: "option", id: `${dropdown.id}-${i}` },
+                    el("div", { textContent: `${m.title}${m.year ? ` (${m.year})` : ""}` }),
+                    el("div", { className: "meta", textContent: `${m.genres.join(" · ")} — ${m.ratings.toLocaleString()} ratings` }));
+      li.setAttribute("aria-selected", i === active);
+      li.addEventListener("mousedown", (e) => { e.preventDefault(); pick(i); });
+      return li;
+    }));
+    if (!results.length && input.value.trim())
+      dropdown.append(el("li", { className: "meta", textContent: "No matching movies" }));
+    dropdown.hidden = !input.value.trim();
+    input.setAttribute("aria-expanded", String(!dropdown.hidden));
+    input.setAttribute("aria-activedescendant", active >= 0 ? `${dropdown.id}-${active}` : "");
+  };
+  const pick = (i) => { const m = results[i]; if (!m) return; input.value = ""; results = []; close(); onPick(m); };
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (!q) { results = []; close(); return; }
+    timer = setTimeout(async () => {
+      const my = ++seq;
+      const data = await api(`/api/search?q=${encodeURIComponent(q)}&limit=8`);
+      if (my !== seq) return;  // a newer query already answered
+      results = data.results; active = results.length ? 0 : -1; draw();
+    }, 120);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (dropdown.hidden) return;
+    if (e.key === "ArrowDown") { active = Math.min(active + 1, results.length - 1); draw(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { active = Math.max(active - 1, 0); draw(); e.preventDefault(); }
+    else if (e.key === "Enter") { pick(active); e.preventDefault(); }
+    else if (e.key === "Escape") close();
+  });
+  input.addEventListener("blur", close);
+}
+
+/* ---------- 1. existing user ---------- */
+
+async function loadUser(id) {
+  $("user-id").value = id;
+  try {
+    const d = await api(`/api/user/${id}?k=10`);
+    $("user-sub").textContent = `User ${d.user} rated ${d.n_rated} movies. The model reads the latest ${d.recent.length}, most recent first.`;
+    renderMovies($("user-recent"), d.recent);
+    renderMovies($("user-recs"), d.recommendations);
+  } catch (err) { showError($("user-recent"), err); $("user-recs").replaceChildren(); }
+}
+$("user-form").addEventListener("submit", (e) => { e.preventDefault(); loadUser(Number($("user-id").value)); });
+$("random-user").addEventListener("click", async () => loadUser((await api("/api/random-user")).user));
+
+/* ---------- 2. your own history ---------- */
+
+let picks = [];
+const PRESETS = {
+  disney: ["toy story", "lion king", "aladdin", "little mermaid", "beauty and the beast", "hercules", "mulan", "bug's life"],
+  noir: ["maltese falcon", "big sleep", "double indemnity", "third man", "chinatown", "touch of evil", "laura (", "sunset blvd"],
+  horror: ["the shining", "the exorcist", "halloween (1978)", "texas chainsaw massacre (1974)", "night of the living dead", "carrie"],
+  scifi: ["alien (", "terminator 2", "blade runner", "matrix", "aliens", "2001: a space odyssey"],
+  comedy: ["ghostbusters", "fletch", "sixteen candles", "ferris bueller", "airplane!", "caddyshack"],
+};
+
+function addPick(m) {
+  if (picks.some((p) => p.id === m.id)) return;
+  picks.push(m);
+  refreshOwn();
+}
+
+async function refreshOwn() {
+  const box = $("picks");
+  box.replaceChildren();
+  picks.forEach((m, i) => {
+    if (i) box.append(el("span", { className: "arrow", textContent: "→" }));
+    const x = el("button", { textContent: "×", title: "Remove", ariaLabel: `Remove ${m.title}` });
+    x.addEventListener("click", () => { picks = picks.filter((p) => p.id !== m.id); refreshOwn(); });
+    box.append(el("span", { className: "pick" }, `${m.title}${m.year ? ` (${m.year})` : ""}`, x));
+  });
+  if (!picks.length) box.append(el("span", { className: "empty", textContent: "Nothing yet. Search above or try a preset." }));
+  $("short-note").hidden = !(picks.length > 0 && picks.length < 6);
+  if (!picks.length) { renderMovies($("own-recs"), []); renderMovies($("own-closest"), []); return; }
+  try {
+    const d = await api("/api/recommend", { items: picks.map((p) => p.id), k: 10 });
+    renderMovies($("own-recs"), d.two_tower, { onAdd: addPick });
+    renderMovies($("own-closest"), d.closest_to_picks, { onAdd: addPick });
+  } catch (err) { showError($("own-recs"), err); }
+}
+
+async function loadPreset(name) {
+  const found = await Promise.all(PRESETS[name].map((q) => api(`/api/search?q=${encodeURIComponent(q)}&limit=1`)));
+  picks = found.map((d) => d.results[0]).filter(Boolean);
+  refreshOwn();
+}
+document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => loadPreset(b.dataset.preset)));
+$("own-clear").addEventListener("click", () => { picks = []; refreshOwn(); });
+makeSearch($("own-search"), $("own-dropdown"), addPick);
+
+/* ---------- 3. similar movies ---------- */
+
+async function showSimilar(m) {
+  selectTab($("tab-similar"));
+  try {
+    const d = await api(`/api/similar/${m.id}?k=12`);
+    const hero = $("sim-hero");
+    hero.replaceChildren(el("h2", { textContent: `${d.movie.title}${d.movie.year ? ` (${d.movie.year})` : ""}` }),
+                         el("div", { className: "tags" }, ...d.movie.genres.map((g) => el("span", { className: "tag", textContent: g }))));
+    renderMovies($("sim-list"), d.similar);
+  } catch (err) { showError($("sim-list"), err); }
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+makeSearch($("sim-search"), $("sim-dropdown"), showSimilar);
+
+/* ---------- start ---------- */
+
+(async () => {
+  try {
+    const info = await api("/api/info");
+    const fmt = (x) => (x == null ? "—" : x.toFixed(3));
+    const stat = (label, value) => el("span", { className: "stat" }, `${label} `, el("b", { textContent: value }));
+    $("stats").replaceChildren(
+      stat("History encoder:", info.history_encoder),
+      stat("Movies:", info.n_movies.toLocaleString()),
+      stat("Users:", info.n_users.toLocaleString()),
+      stat("Test Recall@10:", `${fmt(info.test["recall@10"])} vs ${fmt(info.test_popularity["recall@10"])} for popularity`),
+    );
+  } catch (err) { $("stats").textContent = `Could not reach the server: ${err.message}`; }
+  loadUser(42);
+  refreshOwn();
+  const first = await api("/api/search?q=alien (&limit=1");
+  if (first.results[0]) { await showSimilar(first.results[0]); selectTab($("tab-user")); }
+})();
+</script>
+</body>
+</html>
