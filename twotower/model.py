@@ -1,0 +1,138 @@
+"""The two towers, the combined model, and the training loss."""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .data import AGE_CODES, GENRES, MAX_GENRES, N_OCCUPATIONS, N_YEAR_BUCKETS, Dataset
+
+
+def mlp(in_dim: int, hidden: list[int], out_dim: int, dropout: float) -> nn.Sequential:
+    layers: list[nn.Module] = []
+    d = in_dim
+    for h in hidden:
+        layers += [nn.Linear(d, h), nn.ReLU(), nn.Dropout(dropout)]
+        d = h
+    layers.append(nn.Linear(d, out_dim))
+    return nn.Sequential(*layers)
+
+
+def masked_mean(emb: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """Average embeddings over the non-padding (id > 0) positions."""
+    mask = (ids > 0).unsqueeze(-1).to(emb.dtype)
+    return (emb * mask).sum(1) / mask.sum(1).clamp(min=1.0)
+
+
+class UserTower(nn.Module):
+    """User id + demographics + mean of recently watched items -> user vector."""
+
+    def __init__(self, n_users: int, n_items: int, emb_dim: int, hidden: list[int], out_dim: int, dropout: float):
+        super().__init__()
+        self.user_id = nn.Embedding(n_users + 1, emb_dim)
+        self.gender = nn.Embedding(2, 8)
+        self.age = nn.Embedding(len(AGE_CODES), 8)
+        self.occ = nn.Embedding(N_OCCUPATIONS, 8)
+        self.history = nn.Embedding(n_items + 1, emb_dim, padding_idx=0)
+        self.net = mlp(2 * emb_dim + 24, hidden, out_dim, dropout)
+
+    def forward(self, user_ids, gender, age, occ, hist):
+        x = torch.cat(
+            [
+                self.user_id(user_ids),
+                self.gender(gender),
+                self.age(age),
+                self.occ(occ),
+                masked_mean(self.history(hist), hist),
+            ],
+            dim=-1,
+        )
+        return F.normalize(self.net(x), dim=-1)
+
+
+class ItemTower(nn.Module):
+    """Item id + genres + release-year bucket -> item vector.
+
+    ID dropout: during training the id embedding is zeroed for a fraction of
+    rows, so the tower also learns to place items from content features alone.
+    That gives sensible vectors for movies with few or no ratings.
+    """
+
+    def __init__(self, n_items: int, emb_dim: int, hidden: list[int], out_dim: int, dropout: float, id_dropout: float):
+        super().__init__()
+        self.item_id = nn.Embedding(n_items + 1, emb_dim)
+        self.genre = nn.Embedding(len(GENRES) + 1, 16, padding_idx=0)
+        self.year = nn.Embedding(N_YEAR_BUCKETS, 8)
+        self.id_dropout = id_dropout
+        self.net = mlp(emb_dim + 24, hidden, out_dim, dropout)
+
+    def forward(self, item_ids, genres, year):
+        id_e = self.item_id(item_ids)
+        if self.training and self.id_dropout > 0:
+            keep = (torch.rand(id_e.shape[0], 1, device=id_e.device) >= self.id_dropout).to(id_e.dtype)
+            id_e = id_e * keep
+        x = torch.cat([id_e, masked_mean(self.genre(genres), genres), self.year(year)], dim=-1)
+        return F.normalize(self.net(x), dim=-1)
+
+
+class TwoTowerModel(nn.Module):
+    """Holds both towers plus the feature tables, so callers pass only ids."""
+
+    def __init__(
+        self,
+        n_users: int,
+        n_items: int,
+        emb_dim: int = 64,
+        hidden: list[int] | None = None,
+        out_dim: int = 64,
+        dropout: float = 0.1,
+        id_dropout: float = 0.1,
+        temperature: float = 0.05,
+    ):
+        super().__init__()
+        hidden = list(hidden or [256, 128])
+        self.temperature = temperature
+        self.user_tower = UserTower(n_users, n_items, emb_dim, hidden, out_dim, dropout)
+        self.item_tower = ItemTower(n_items, emb_dim, hidden, out_dim, dropout, id_dropout)
+        self.register_buffer("user_gender", torch.zeros(n_users + 1, dtype=torch.long))
+        self.register_buffer("user_age", torch.zeros(n_users + 1, dtype=torch.long))
+        self.register_buffer("user_occ", torch.zeros(n_users + 1, dtype=torch.long))
+        self.register_buffer("item_genres", torch.zeros(n_items + 1, MAX_GENRES, dtype=torch.long))
+        self.register_buffer("item_year", torch.zeros(n_items + 1, dtype=torch.long))
+
+    def set_features(self, ds: Dataset) -> None:
+        for name in ("user_gender", "user_age", "user_occ", "item_genres", "item_year"):
+            getattr(self, name).copy_(torch.from_numpy(getattr(ds, name)))
+
+    def user_embedding(self, user_ids: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
+        hist = hist.long()
+        return self.user_tower(user_ids, self.user_gender[user_ids], self.user_age[user_ids], self.user_occ[user_ids], hist)
+
+    def item_embedding(self, item_ids: torch.Tensor) -> torch.Tensor:
+        return self.item_tower(item_ids, self.item_genres[item_ids], self.item_year[item_ids])
+
+    @torch.no_grad()
+    def all_item_embeddings(self, batch_size: int = 8192) -> torch.Tensor:
+        """Vectors for every item index (row 0 is padding; callers must ignore it)."""
+        n = self.item_year.shape[0]
+        ids = torch.arange(n, device=self.item_year.device)
+        return torch.cat([self.item_embedding(ids[s : s + batch_size]) for s in range(0, n, batch_size)])
+
+
+def in_batch_softmax_loss(
+    u: torch.Tensor, v: torch.Tensor, item_ids: torch.Tensor, log_q: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Sampled softmax where each row's positive is its own item and the other
+    items in the batch are negatives.
+
+    log_q: log of each item's sampling probability. Popular items show up as
+    in-batch negatives more often, so subtracting log_q (the logQ correction)
+    stops the model from simply learning to push popular items down.
+    """
+    logits = u @ v.T / temperature - log_q[item_ids].unsqueeze(0)
+    # The same item can appear twice in a batch; don't count it as a negative for itself.
+    same = item_ids.unsqueeze(0) == item_ids.unsqueeze(1)
+    same.fill_diagonal_(False)
+    logits = logits.masked_fill(same, float("-inf"))
+    labels = torch.arange(len(u), device=u.device)
+    return F.cross_entropy(logits, labels)

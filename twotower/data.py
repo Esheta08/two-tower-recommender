@@ -1,0 +1,162 @@
+"""Load MovieLens-1M (or the synthetic stand-in), build features, and split by time.
+
+Every user's ratings are sorted by timestamp. The last interaction is the test
+target, the second-to-last is the validation target, and everything before
+that becomes training examples of the form (user, recent history, next item).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+
+GENRES = [
+    "Action", "Adventure", "Animation", "Children's", "Comedy", "Crime",
+    "Documentary", "Drama", "Fantasy", "Film-Noir", "Horror", "Musical",
+    "Mystery", "Romance", "Sci-Fi", "Thriller", "War", "Western",
+]
+GENRE_TO_ID = {g: i + 1 for i, g in enumerate(GENRES)}  # 0 is padding
+AGE_CODES = [1, 18, 25, 35, 45, 50, 56]
+N_OCCUPATIONS = 21
+MAX_GENRES = 6
+YEAR_MIN, YEAR_BUCKET, N_YEAR_BUCKETS = 1915, 5, 20  # bucket 0 = unknown year
+
+
+@dataclass
+class Split:
+    users: np.ndarray  # (N,) user index
+    hist: np.ndarray  # (N, max_hist) item indices of earlier interactions, left-padded with 0
+    targets: np.ndarray  # (N,) item index to predict
+    seen: list[np.ndarray] | None = None  # per row: items to exclude when ranking (eval only)
+
+
+@dataclass
+class Dataset:
+    n_users: int
+    n_items: int
+    max_hist: int
+    # Feature tables, indexed by user/item index. Row 0 is padding.
+    user_gender: np.ndarray
+    user_age: np.ndarray
+    user_occ: np.ndarray
+    item_genres: np.ndarray  # (n_items + 1, MAX_GENRES)
+    item_year: np.ndarray
+    # Lookup tables for humans.
+    titles: list[str]
+    genre_text: list[str]
+    raw_user_ids: np.ndarray
+    sequences: list[np.ndarray]  # each user's items in time order
+    train: Split
+    val: Split
+    test: Split
+    item_freq: np.ndarray  # how often each item is a training target
+
+
+def _read(path: Path, names: list[str]) -> pd.DataFrame:
+    return pd.read_csv(path, sep="::", engine="python", names=names, encoding="latin-1")
+
+
+def year_bucket(years: pd.Series) -> np.ndarray:
+    b = ((years - YEAR_MIN) // YEAR_BUCKET + 1).clip(1, N_YEAR_BUCKETS - 1)
+    return b.fillna(0).astype(np.int64).to_numpy()
+
+
+def history_windows(seq: np.ndarray, max_hist: int) -> np.ndarray:
+    """Row i holds the (up to) max_hist items before seq[i], left-padded with 0."""
+    padded = np.concatenate([np.zeros(max_hist, dtype=seq.dtype), seq])
+    return sliding_window_view(padded, max_hist)[: len(seq)]
+
+
+def load_dataset(data_dir: str | Path, max_hist: int = 20) -> Dataset:
+    data_dir = Path(data_dir)
+    ratings = _read(data_dir / "ratings.dat", ["user", "movie", "rating", "ts"])
+    users = _read(data_dir / "users.dat", ["user", "gender", "age", "occ", "zip"])
+    movies = _read(data_dir / "movies.dat", ["movie", "title", "genres"])
+
+    users = users.sort_values("user").reset_index(drop=True)
+    movies = movies.sort_values("movie").reset_index(drop=True)
+    n_users, n_items = len(users), len(movies)
+    user_to_idx = {u: i + 1 for i, u in enumerate(users.user)}
+    movie_to_idx = {m: i + 1 for i, m in enumerate(movies.movie)}
+
+    # --- user features ---
+    user_gender = np.zeros(n_users + 1, dtype=np.int64)
+    user_age = np.zeros(n_users + 1, dtype=np.int64)
+    user_occ = np.zeros(n_users + 1, dtype=np.int64)
+    user_gender[1:] = (users.gender == "M").astype(np.int64)
+    user_age[1:] = users.age.map({a: i for i, a in enumerate(AGE_CODES)}).fillna(0).astype(np.int64)
+    user_occ[1:] = users.occ.clip(0, N_OCCUPATIONS - 1).astype(np.int64)
+
+    # --- item features ---
+    item_genres = np.zeros((n_items + 1, MAX_GENRES), dtype=np.int64)
+    for i, g in enumerate(movies.genres, start=1):
+        ids = [GENRE_TO_ID[x] for x in str(g).split("|") if x in GENRE_TO_ID][:MAX_GENRES]
+        item_genres[i, : len(ids)] = ids
+    years = pd.to_numeric(movies.title.str.extract(r"\((\d{4})\)\s*$")[0], errors="coerce")
+    item_year = np.zeros(n_items + 1, dtype=np.int64)
+    item_year[1:] = year_bucket(years)
+
+    # --- per-user sequences in time order ---
+    ratings["u"] = ratings.user.map(user_to_idx)
+    ratings["i"] = ratings.movie.map(movie_to_idx)
+    ratings = ratings.dropna(subset=["u", "i"]).astype({"u": np.int64, "i": np.int64})
+    ratings = ratings.sort_values(["u", "ts", "i"], kind="stable")
+    u_arr, i_arr = ratings.u.to_numpy(), ratings.i.to_numpy()
+    bounds = np.flatnonzero(np.diff(u_arr)) + 1
+    sequences: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(n_users + 1)]
+    for chunk_u, chunk_i in zip(np.split(u_arr, bounds), np.split(i_arr, bounds)):
+        if len(chunk_u):
+            sequences[chunk_u[0]] = chunk_i
+
+    # --- leave-last-out split ---
+    tr_u, tr_h, tr_t = [], [], []
+    ev = {"val": ([], [], [], []), "test": ([], [], [], [])}
+    for u in range(1, n_users + 1):
+        s = sequences[u]
+        L = len(s)
+        if L == 0:
+            continue
+        w = history_windows(s, max_hist)
+        n_train = L - 2 if L >= 3 else L
+        tr_u.append(np.full(n_train, u, dtype=np.int64))
+        tr_h.append(w[:n_train])
+        tr_t.append(s[:n_train])
+        if L >= 3:
+            for name, pos in (("val", L - 2), ("test", L - 1)):
+                eu, eh, et, es = ev[name]
+                eu.append(u)
+                eh.append(w[pos])
+                et.append(s[pos])
+                es.append(s[:pos])
+
+    train = Split(
+        users=np.concatenate(tr_u),
+        hist=np.concatenate(tr_h).astype(np.int32),
+        targets=np.concatenate(tr_t),
+    )
+
+    def make_eval(name: str) -> Split:
+        eu, eh, et, es = ev[name]
+        return Split(np.array(eu, dtype=np.int64), np.stack(eh).astype(np.int32), np.array(et, dtype=np.int64), es)
+
+    return Dataset(
+        n_users=n_users,
+        n_items=n_items,
+        max_hist=max_hist,
+        user_gender=user_gender,
+        user_age=user_age,
+        user_occ=user_occ,
+        item_genres=item_genres,
+        item_year=item_year,
+        titles=["<pad>"] + movies.title.tolist(),
+        genre_text=[""] + movies.genres.astype(str).tolist(),
+        raw_user_ids=np.concatenate([[0], users.user.to_numpy()]),
+        sequences=sequences,
+        train=train,
+        val=make_eval("val"),
+        test=make_eval("test"),
+        item_freq=np.bincount(train.targets, minlength=n_items + 1),
+    )
