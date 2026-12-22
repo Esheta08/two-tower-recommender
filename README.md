@@ -74,8 +74,8 @@ pip install -r requirements.txt
 python -m pytest -q tests                      # synthetic data, ~20 s
 
 python scripts/download_movielens.py           # MovieLens-1M → data/ml-1m/
-python -m twotower.train                       # transformer encoder, ~1 h on a laptop CPU
-python -m twotower.train --history-encoder mean  # ~7 min, lower scores
+python -m twotower.train                       # transformer encoder, ~14 min on an M2 GPU
+python -m twotower.train --history-encoder mean  # faster, lower scores
 python -m twotower.recommend --user 42
 python -m twotower.recommend --similar-to "Toy Story"
 ```
@@ -83,7 +83,9 @@ python -m twotower.recommend --similar-to "Toy Story"
 No download? `python -m twotower.train --synthetic` runs the whole pipeline on generated data.
 
 Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
-`--id-dropout`, `--history-encoder`, and `--no-logq` (to measure what the correction is worth).
+`--id-dropout`, `--history-encoder`, `--no-logq` (to measure what the correction is worth),
+and `--device`. By default training uses an NVIDIA GPU if there is one, then an
+Apple-silicon GPU (`mps`), then the CPU.
 
 ## Results
 
@@ -99,9 +101,9 @@ Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
 
 6,040 users, 3,883 movies, 988k training examples. Test set = each user's last
 movie, ranked against every movie they haven't rated. 20 epochs unless noted.
-Epoch times were measured with two runs sharing a laptop CPU.
+The "CPU epoch" times below were measured with two runs sharing an M2 CPU.
 
-| Model | Recall@10 | Recall@50 | Recall@100 | NDCG@10 | MRR | Time / epoch |
+| Model | Recall@10 | Recall@50 | Recall@100 | NDCG@10 | MRR | CPU epoch |
 |---|---|---|---|---|---|---|
 | Popularity | 0.035 | 0.129 | 0.213 | 0.017 | 0.019 | — |
 | Mean history, no logQ | 0.111 | 0.313 | 0.425 | 0.056 | 0.052 | ~20 s |
@@ -114,8 +116,18 @@ Epoch times were measured with two runs sharing a laptop CPU.
   raises Recall@10 by 44% (GRU) and 57% (transformer). The movies a user
   watched most recently say the most about what comes next.
 - The transformer finds the user's real next movie in its top 10 about **8× as often** as popularity.
-- The cost is training time: about 10× slower per epoch than the average.
+- The cost is training time: on the CPU, about 10× slower per epoch than the average.
   Serving is still one user-tower pass plus a vector lookup.
+
+**CPU vs Apple GPU (M2), transformer, 20 epochs:**
+
+| Device | Time per epoch | Total | Test Recall@10 | Test Recall@50 |
+|---|---|---|---|---|
+| CPU (8 cores) | ~3–4 min | ~65 min | 0.296 | 0.551 |
+| Apple GPU (`mps`) | ~40 s | **13.4 min** | 0.288 | 0.555 |
+
+The GPU is about 5× faster. The two runs differ only by random noise: with
+6,040 test users, Recall@10 has a standard error of about 0.006.
 - The logQ correction is worth a lot. Without it, popular movies are pushed
   down too hard, and the mean model's Recall@10 drops from 0.188 to 0.111.
 
