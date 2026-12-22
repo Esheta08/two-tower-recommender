@@ -4,6 +4,10 @@ A retrieval model in PyTorch, trained on MovieLens-1M. One tower embeds a
 user, the other embeds a movie, and the recommendations are the movies whose
 vectors have the highest dot product with the user's vector.
 
+![The demo web app: user 42's recent 1980s comedies, and the model's recommendations of more 1980s comedies](docs/demo-user.png)
+
+*The [demo web app](#demo): user 42 has been watching 1980s comedies, so the model recommends more of them.*
+
 ```
             USER TOWER                                ITEM TOWER
  user id ─┐                               movie id ─┐  (dropped 10% of the time)
@@ -90,6 +94,10 @@ Needs a trained model in `artifacts/`. Three modes:
 The same server answers JSON: `/api/user/42`, `/api/similar/1`,
 `/api/search?q=matrix` and `POST /api/recommend {"items": [...]}`. See the
 docstring in `twotower/app.py`.
+
+![The 'Your own history' tab: eight film noir picks, with the two-tower model's recommendations next to the vector-average baseline](docs/demo-own-history.png)
+
+*Eight film noir picks. Left: the two-tower model. Right: the vector-average baseline.*
 
 **What the demo shows about the model.** With 6 or more picks the user tower
 gives personal results: eight noir classics lead to *The Manchurian Candidate*,
