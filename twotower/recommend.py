@@ -15,9 +15,8 @@ import torch
 
 from .data import history_windows
 from .index import ItemIndex
-from .model import TwoTowerModel
+from .model import NEW_USER, TwoTowerModel
 
-NEW_USER = 0  # user index used for histories typed in by hand (see _set_up_new_user)
 _TITLE = re.compile(r"^(?P<name>.*?)(?: \((?P<year>\d{4})\))?\s*$")
 _ARTICLE = re.compile(r"^(?P<rest>.*), (?P<article>The|A|An|La|Le|Les|Il|Das|Der|Die|El|L')$")
 
@@ -66,21 +65,7 @@ class Recommender:
         all_items = np.concatenate(seqs) if seqs else np.zeros(0, dtype=np.int64)
         self.popularity = np.bincount(all_items, minlength=self.n_items + 1)
         self._pretty = [pretty_title(t) for t in self.meta["titles"]]
-        self._set_up_new_user()
-
-    @torch.no_grad()
-    def _set_up_new_user(self) -> None:
-        """Make user index 0 a 'typical' user, for histories typed in by hand.
-
-        Row 0 of the user-id table is never trained, so it is replaced with the
-        average trained user embedding, and the demographics with the most common
-        values. The history then carries the personal signal.
-        """
-        tower = self.model.user_tower
-        tower.user_id.weight[NEW_USER] = tower.user_id.weight[1:].mean(0)
-        for name in ("user_gender", "user_age", "user_occ"):
-            buf = getattr(self.model, name)
-            buf[NEW_USER] = torch.mode(buf[1:]).values
+        self.model.set_up_new_user()  # for histories typed in by hand
 
     # ---------- item lookups ----------
 

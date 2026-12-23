@@ -14,8 +14,14 @@ import numpy as np
 import torch
 
 from .data import load_dataset
-from .evaluate import evaluate_cold_start, evaluate_model, evaluate_popularity
-from .model import HISTORY_ENCODERS, TwoTowerModel, in_batch_softmax_loss
+from .evaluate import (
+    evaluate_cold_start,
+    evaluate_model,
+    evaluate_new_users,
+    evaluate_popularity,
+    format_new_users,
+)
+from .model import HISTORY_ENCODERS, NEW_USER, TwoTowerModel, in_batch_softmax_loss
 from .synthetic import make_synthetic
 
 
@@ -54,9 +60,38 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--hold-out-frac", type=float, default=0.0,
         help="cold-start test: hide this fraction of movies from training, then measure how they are ranked",
     )
+    p.add_argument(
+        "--user-dropout", type=float, default=0.1,
+        help="fraction of training rows whose user is replaced by the 'unknown user' slot used for new users",
+    )
+    p.add_argument(
+        "--short-hist-prob", type=float, default=0.3,
+        help="fraction of training rows whose history is cut to its last 1..--short-hist-max movies",
+    )
+    p.add_argument("--short-hist-max", type=int, default=5)
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
+
+
+def augment_batch(users: torch.Tensor, hist: torch.Tensor, args: argparse.Namespace):
+    """Make some training rows look like new users, so the user tower learns to cope.
+
+    - user dropout: the user becomes NEW_USER (no id, typical demographics)
+    - short history: keep only the last k movies, k uniform in 1..short_hist_max
+    Histories are left-padded, so cutting means zeroing the leftmost columns.
+    """
+    n = len(users)
+    if args.user_dropout > 0:
+        drop = torch.rand(n, device=users.device) < args.user_dropout
+        users = users.masked_fill(drop, NEW_USER)
+    if args.short_hist_prob > 0:
+        T = hist.shape[1]
+        cut_rows = torch.rand(n, device=hist.device) < args.short_hist_prob
+        keep = torch.randint(1, args.short_hist_max + 1, (n,), device=hist.device)
+        cols = torch.arange(T, device=hist.device)
+        hist = hist.masked_fill(cut_rows.unsqueeze(1) & (cols.unsqueeze(0) < (T - keep).unsqueeze(1)), 0)
+    return users, hist
 
 
 def fmt(m: dict[str, float]) -> str:
@@ -85,7 +120,7 @@ def main(argv=None) -> dict:
     config = dict(
         n_users=ds.n_users, n_items=ds.n_items, emb_dim=args.emb_dim, hidden=args.hidden,
         out_dim=args.out_dim, dropout=args.dropout, id_dropout=args.id_dropout, temperature=args.temperature,
-        history_encoder=args.history_encoder, max_hist=args.max_hist,
+        history_encoder=args.history_encoder, max_hist=args.max_hist, user_dropout=args.user_dropout,
     )
     model = TwoTowerModel(**config)
     model.set_features(ds)
@@ -112,7 +147,7 @@ def main(argv=None) -> dict:
         total, steps = 0.0, 0
         for s in range(0, n - args.batch_size + 1, args.batch_size):  # drop the ragged last batch
             idx = perm[s : s + args.batch_size]
-            u = model.user_embedding(users[idx], hist[idx])
+            u = model.user_embedding(*augment_batch(users[idx], hist[idx], args))
             v = model.item_embedding(targets[idx])
             loss = in_batch_softmax_loss(u, v, targets[idx], log_q, model.temperature)
             opt.zero_grad(set_to_none=True)
@@ -132,6 +167,9 @@ def main(argv=None) -> dict:
     pop = evaluate_popularity(ds.item_freq, ds.test)
     print(f"\nTest  two-tower : {fmt(test)}")
     print(f"Test  popularity: {fmt(pop)}")
+    new_users = evaluate_new_users(model, ds.test, ds.item_freq, device)
+    print("\nNew users (no id, only their last n movies; blockbusters = share of top-10 from the 100 most-rated):")
+    print(format_new_users(new_users))
     cold = None
     if ds.cold is not None:
         cold = evaluate_cold_start(model, ds.cold, ds.held_out_items, device)
@@ -158,7 +196,10 @@ def main(argv=None) -> dict:
         },
         out / "model.pt",
     )
-    metrics = {"data": str(data_dir), "args": vars(args), "history": history, "test": test, "test_popularity": pop}
+    metrics = {
+        "data": str(data_dir), "args": vars(args), "history": history, "test": test, "test_popularity": pop,
+        "new_users": {str(k): v for k, v in new_users.items()},
+    }
     if cold is not None:
         metrics["cold_start"] = cold
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2))

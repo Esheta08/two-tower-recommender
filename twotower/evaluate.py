@@ -8,18 +8,26 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+import torch.nn.functional as F
+
 from .data import Split
-from .model import TwoTowerModel
+from .model import NEW_USER, TwoTowerModel
 
 KS = (10, 50, 100)
 
 
-def _ranks(scores: torch.Tensor, targets: torch.Tensor, seen: list[np.ndarray]) -> torch.Tensor:
+def _mask(scores: torch.Tensor, seen: list[np.ndarray]) -> torch.Tensor:
+    """Copy of scores with the padding row and each row's seen items set to -inf."""
     scores = scores.clone()
     scores[:, 0] = float("-inf")  # padding row
     rows = np.repeat(np.arange(len(seen)), [len(s) for s in seen])
-    cols = np.concatenate(seen) if len(rows) else np.zeros(0, dtype=np.int64)
+    cols = np.concatenate(seen).astype(np.int64) if len(rows) else np.zeros(0, dtype=np.int64)
     scores[torch.from_numpy(rows), torch.from_numpy(cols)] = float("-inf")
+    return scores
+
+
+def _ranks(scores: torch.Tensor, targets: torch.Tensor, seen: list[np.ndarray]) -> torch.Tensor:
+    scores = _mask(scores, seen)
     target_scores = scores.gather(1, targets.unsqueeze(1))
     return (scores > target_scores).sum(1)  # 0-based rank of the true item
 
@@ -115,3 +123,78 @@ def evaluate_cold_start(model: TwoTowerModel, cold: Split, held_out: np.ndarray,
         model.item_id_known.copy_(known)
     out["random"] = evaluate_random(cold, held_out, n_items)
     return out
+
+
+NEW_USER_LENGTHS = (1, 2, 3, 5, 10, 20)
+
+
+@torch.no_grad()
+def evaluate_new_users(
+    model: TwoTowerModel,
+    split: Split,
+    item_freq: np.ndarray,
+    device: torch.device,
+    lengths=NEW_USER_LENGTHS,
+    popular_top: int = 100,
+    batch_size: int = 1024,
+) -> dict:
+    """Simulate brand-new users, like someone typing picks into the demo.
+
+    For each test row the user becomes NEW_USER (no MovieLens id, typical
+    demographics), only their n most recent movies are kept, and only those n
+    movies are excluded from the ranking. Two methods are compared:
+      two_tower        - the user tower reading the n movies
+      closest_to_picks - the average of the n movies' item vectors
+    Besides recall@10 and ndcg@10, blockbuster_share is the fraction of top-10
+    slots taken by the `popular_top` most-rated movies: how much a method falls
+    back to "everyone likes these".
+    """
+    model.eval()
+    w = model.user_tower.user_id.weight
+    saved = [w[NEW_USER].clone()] + [getattr(model, b)[NEW_USER].clone() for b in ("user_gender", "user_age", "user_occ")]
+    model.set_up_new_user()
+    try:
+        items = model.all_item_embeddings()
+        is_popular = torch.zeros(items.shape[0], dtype=torch.bool)
+        is_popular[torch.from_numpy(np.argsort(-item_freq, kind="stable")[:popular_top])] = True
+        T = split.hist.shape[1]
+        out = {}
+        for n in lengths:
+            h = split.hist.astype(np.int64).copy()
+            h[:, : max(T - n, 0)] = 0
+            seen = [row[row > 0] for row in h]
+            acc = {name: ([], []) for name in ("two_tower", "closest_to_picks")}
+            for s in range(0, len(h), batch_size):
+                hb = torch.from_numpy(h[s : s + batch_size]).to(device)
+                u = model.user_embedding(torch.full((len(hb),), NEW_USER, device=device), hb)
+                m = (hb > 0).unsqueeze(-1).to(items.dtype)
+                q = F.normalize((items[hb] * m).sum(1) / m.sum(1).clamp(min=1.0), dim=-1)
+                targets = torch.from_numpy(split.targets[s : s + batch_size])
+                for name, vec in (("two_tower", u), ("closest_to_picks", q)):
+                    scores = _mask((vec @ items.T).cpu(), seen[s : s + batch_size])
+                    acc[name][0].append((scores > scores.gather(1, targets.unsqueeze(1))).sum(1))
+                    acc[name][1].append(is_popular[scores.topk(10, dim=1).indices].double().mean(1))
+            out[n] = {}
+            for name, (ranks, shares) in acc.items():
+                summary = summarize(torch.cat(ranks), ks=(10,))
+                out[n][name] = {
+                    "recall@10": summary["recall@10"],
+                    "ndcg@10": summary["ndcg@10"],
+                    "blockbuster_share": torch.cat(shares).mean().item(),
+                }
+        return out
+    finally:
+        w[NEW_USER] = saved[0]
+        for b, v in zip(("user_gender", "user_age", "user_occ"), saved[1:]):
+            getattr(model, b)[NEW_USER] = v
+
+
+def format_new_users(res: dict) -> str:
+    lines = ["  movies known |  two-tower R@10  blockbusters | vector-avg R@10  blockbusters"]
+    for n, r in res.items():
+        a, b = r["two_tower"], r["closest_to_picks"]
+        lines.append(
+            f"  {n:>12} |  {a['recall@10']:>13.4f}  {a['blockbuster_share']:>11.0%} |"
+            f" {b['recall@10']:>15.4f}  {b['blockbuster_share']:>11.0%}"
+        )
+    return "\n".join(lines)

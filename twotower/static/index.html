@@ -159,8 +159,8 @@
     <div class="label" id="picks-label">Your picks, oldest → newest:</div>
     <div class="picks" id="picks"></div>
     <div class="note" id="short-note" hidden>
-      With fewer than 6 movies, the two-tower model leans towards popular films: it was trained on users with
-      20 or more ratings. The “Closest to your picks” list, which just averages the movie vectors, copes better with short lists.
+      With just one or two movies there is little to go on. Results get more personal as you add more:
+      the model was trained to work from as few as one movie.
     </div>
     <div class="grid">
       <div class="card">
@@ -343,7 +343,7 @@ async function refreshOwn() {
     box.append(el("span", { className: "pick" }, `${m.title}${m.year ? ` (${m.year})` : ""}`, x));
   });
   if (!picks.length) box.append(el("span", { className: "empty", textContent: "Nothing yet. Search above or try a preset." }));
-  $("short-note").hidden = !(picks.length > 0 && picks.length < 6);
+  $("short-note").hidden = !(picks.length > 0 && picks.length < 3);
   if (!picks.length) { renderMovies($("own-recs"), []); renderMovies($("own-closest"), []); return; }
   try {
     const d = await api("/api/recommend", { items: picks.map((p) => p.id), k: 10 });

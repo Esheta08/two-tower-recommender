@@ -114,13 +114,12 @@ docstring in `twotower/app.py`.
 
 *Eight film noir picks. Left: the two-tower model. Right: the vector-average baseline.*
 
-**What the demo shows about the model.** With 6 or more picks the user tower
-gives personal results: eight noir classics lead to *The Manchurian Candidate*,
-*L.A. Confidential* and *Strangers on a Train*. With only 3–4 picks it falls
-back to blockbusters such as *Star Wars*, because it was trained only on users
-with 20 or more ratings. The vector-average baseline copes better with very
-short lists. A hand-made history uses a "typical" user: the average user
-embedding and the most common demographics.
+**What the demo shows about the model.** The user tower gives personal results
+even from a few picks: *The Exorcist* alone leads to *Carrie*, *The Birds* and
+*Misery*; three noir films lead to *Notorious*, *Key Largo* and *The Grifters*.
+Before the model was trained for new users (see [New users](#new-users-with-only-a-few-movies)),
+those three noir films led to *Star Wars* and *Back to the Future*. A hand-made
+history uses the trained "unknown user" slot with the most common demographics.
 
 ## Run it
 
@@ -139,7 +138,8 @@ No download? `python -m twotower.train --synthetic` runs the whole pipeline on g
 
 Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
 `--id-dropout`, `--history-encoder`, `--no-logq` (to measure what the correction is worth),
-`--hold-out-frac` (cold-start test, see Results) and `--device`. By default training uses an NVIDIA GPU if there is one, then an
+`--hold-out-frac` (cold-start test, see Results), `--user-dropout` and
+`--short-hist-prob` (new-user training, on by default) and `--device`. By default training uses an NVIDIA GPU if there is one, then an
 Apple-silicon GPU (`mps`), then the CPU.
 
 ## Results
@@ -165,7 +165,8 @@ The "CPU epoch" times below were measured with two runs sharing an M2 CPU.
 | Mean history (8 epochs) | 0.169 | 0.398 | — | 0.088 | 0.078 | ~15 s |
 | Mean history | 0.188 | 0.432 | 0.550 | 0.100 | 0.088 | ~20 s |
 | GRU history | 0.270 | 0.529 | 0.639 | 0.156 | 0.136 | ~1¾ min |
-| **Transformer history (default)** | **0.296** | **0.551** | **0.653** | **0.170** | **0.146** | ~3–4 min |
+| Transformer history | 0.296 | 0.551 | 0.653 | 0.170 | 0.146 | ~3–4 min |
+| **Transformer + new-user training (default)** | **0.288** | **0.546** | **0.656** | **0.169** | **0.148** | GPU ~35 s |
 
 - **Order matters.** Reading the history as a sequence instead of an average
   raises Recall@10 by 44% (GRU) and 57% (transformer). The movies a user
@@ -185,6 +186,44 @@ The GPU is about 5× faster. The two runs differ only by random noise: with
 6,040 test users, Recall@10 has a standard error of about 0.006.
 - The logQ correction is worth a lot. Without it, popular movies are pushed
   down too hard, and the mean model's Recall@10 drops from 0.188 to 0.111.
+
+### New users with only a few movies
+
+Every MovieLens user has 20 or more ratings, so at first the user tower never
+saw a short history and always had a user id to lean on. Someone typing three
+movies into the demo has neither. To measure this, each test user is turned
+into a brand-new user: no id, typical demographics, and only their *n* most
+recent movies. "Blockbusters" is the share of top-10 slots taken by the 100
+most-rated movies.
+
+| Movies known | Before: Recall@10 | Blockbusters | **After: Recall@10** | Blockbusters | Vector-average baseline |
+|---|---|---|---|---|---|
+| 1 | 0.011 | 92% | **0.152** | 31% | 0.102 |
+| 2 | 0.014 | 92% | **0.209** | 31% | 0.115 |
+| 3 | 0.024 | 93% | **0.227** | 32% | 0.120 |
+| 5 | 0.108 | 75% | **0.238** | 32% | 0.098 |
+| 10 | 0.219 | 42% | **0.250** | 30% | 0.075 |
+| 20 | 0.242 | 33% | **0.260** | 29% | 0.046 |
+
+The fix is two kinds of training-time augmentation (`augment_batch` in `train.py`):
+
+- **Short histories** (`--short-hist-prob 0.3`): 30% of training rows keep only
+  their last 1–5 movies.
+- **Unknown user** (`--user-dropout 0.1`): 10% of rows replace the user with
+  the "unknown user" slot (user index 0, typical demographics), the same slot
+  the demo uses for typed-in picks. That slot is now trained instead of being
+  an average of other users.
+
+Results:
+
+- With 1–3 movies, Recall@10 is **10–14× higher**, and blockbusters drop from
+  92% of the list to about 30%. The model now beats the vector-average baseline
+  at every history length; before, it lost below 5 movies.
+- No measurable cost for normal users: test Recall@10 is 0.288, the same as a
+  GPU run of the same model without augmentation (0.288). The CPU run in the
+  table above scored 0.296; runs differ by about ±0.006.
+- A stronger setting (20% unknown user, 50% short histories) gave the same
+  results within noise, so the moderate one is the default.
 
 **Movies the model has never seen.** To test whether the item tower can
 place a movie with no ratings, `--hold-out-frac 0.1` hides 371 randomly chosen
@@ -234,10 +273,8 @@ classics (Star Wars, The Shawshank Redemption, Schindler's List) rather than oth
 
 ## Next steps
 
-- **New users with few movies:** train on randomly shortened histories (and
-  with the user-id embedding dropped some of the time), so the user tower
-  learns to work from 2–5 movies.
-
+- **Demographics for new users:** the demo uses the most common age, gender
+  and occupation; asking for them (or training an "unknown" category) could help.
 - **Ranking stage:** rerank the top 200 candidates with a heavier model that can cross user and item features.
 - **Longer history:** try `--max-hist 50`; the transformer may use more context well.
 - **Title text:** add a sentence-embedding of the title or plot to the item tower.

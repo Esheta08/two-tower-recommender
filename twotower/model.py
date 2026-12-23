@@ -9,6 +9,9 @@ from torch.nn.utils.rnn import pack_padded_sequence
 from .data import AGE_CODES, GENRES, MAX_GENRES, N_OCCUPATIONS, N_YEAR_BUCKETS, Dataset
 
 
+NEW_USER = 0  # user index for someone with no MovieLens id (a hand-made history)
+
+
 def mlp(in_dim: int, hidden: list[int], out_dim: int, dropout: float) -> nn.Sequential:
     layers: list[nn.Module] = []
     d = in_dim
@@ -163,10 +166,14 @@ class TwoTowerModel(nn.Module):
         temperature: float = 0.05,
         history_encoder: str = "mean",
         max_hist: int = 20,
+        user_dropout: float = 0.0,
     ):
         super().__init__()
         hidden = list(hidden or [256, 128])
         self.temperature = temperature
+        # Fraction of training rows whose user was replaced by NEW_USER (row 0).
+        # Above 0, row 0 is a trained "unknown user"; at 0 it is never trained.
+        self.user_dropout = user_dropout
         self.user_tower = UserTower(n_users, n_items, emb_dim, hidden, out_dim, dropout, history_encoder, max_hist)
         self.item_tower = ItemTower(n_items, emb_dim, hidden, out_dim, dropout, id_dropout)
         self.register_buffer("user_gender", torch.zeros(n_users + 1, dtype=torch.long))
@@ -181,6 +188,27 @@ class TwoTowerModel(nn.Module):
         for name in ("user_gender", "user_age", "user_occ", "item_genres", "item_year"):
             getattr(self, name).copy_(torch.from_numpy(getattr(ds, name)))
         self.item_id_known.copy_(torch.from_numpy(ds.item_freq > 0))
+        self._typical_demographics()
+
+    @torch.no_grad()
+    def _typical_demographics(self) -> None:
+        """Give NEW_USER (row 0) the most common gender, age and occupation."""
+        for name in ("user_gender", "user_age", "user_occ"):
+            buf = getattr(self, name)
+            buf[NEW_USER] = torch.mode(buf[1:].cpu()).values.to(buf.device)
+
+    @torch.no_grad()
+    def set_up_new_user(self) -> None:
+        """Make NEW_USER usable for someone with no MovieLens id.
+
+        With user dropout in training, row 0 is already a trained "unknown user".
+        Without it, row 0 was never trained, so it is replaced by the average
+        user embedding. Either way the demographics are the most common ones.
+        """
+        if self.user_dropout == 0:
+            w = self.user_tower.user_id.weight
+            w[NEW_USER] = w[1:].mean(0)
+        self._typical_demographics()
 
     def user_embedding(self, user_ids: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
         hist = hist.long()
