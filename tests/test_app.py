@@ -4,6 +4,7 @@ import threading
 import urllib.error
 import urllib.request
 
+import numpy as np
 import pytest
 
 from twotower.app import ApiError, load_api, make_server
@@ -62,6 +63,19 @@ def test_recommend_for_own_history(api):
     for bad in ({"items": "1,2"}, {"items": [0]}, {"items": [1], "k": "5"}, {"items": list(range(1, 200))}):
         with pytest.raises(ApiError):
             api.handle("POST", "/api/recommend", {}, bad)
+
+
+def test_untrained_movies_are_not_recommended(api):
+    rec = api.rec
+    hidden = [i for i, _ in rec.for_history([3, 1, 2], k=5)]
+    before = rec.untrained
+    try:
+        rec.untrained = np.append(before, hidden)
+        again = [i for i, _ in rec.for_history([3, 1, 2], k=5)]
+        closest = [i for i, _ in rec.closest_to_items([3, 1, 2], k=5)]
+    finally:
+        rec.untrained = before
+    assert len(again) == 5 and not set(hidden) & set(again + closest)
 
 
 def test_similar_endpoint(api):

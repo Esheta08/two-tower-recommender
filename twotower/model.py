@@ -167,6 +167,7 @@ class TwoTowerModel(nn.Module):
         history_encoder: str = "mean",
         max_hist: int = 20,
         user_dropout: float = 0.0,
+        share_item_emb: bool = False,
     ):
         super().__init__()
         hidden = list(hidden or [256, 128])
@@ -176,6 +177,8 @@ class TwoTowerModel(nn.Module):
         self.user_dropout = user_dropout
         self.user_tower = UserTower(n_users, n_items, emb_dim, hidden, out_dim, dropout, history_encoder, max_hist)
         self.item_tower = ItemTower(n_items, emb_dim, hidden, out_dim, dropout, id_dropout)
+        if share_item_emb:  # one id table for "movie in a history" and "movie to recommend"
+            self.user_tower.history = self.item_tower.item_id
         self.register_buffer("user_gender", torch.zeros(n_users + 1, dtype=torch.long))
         self.register_buffer("user_age", torch.zeros(n_users + 1, dtype=torch.long))
         self.register_buffer("user_occ", torch.zeros(n_users + 1, dtype=torch.long))

@@ -1,6 +1,10 @@
 """Load MovieLens-1M (or the synthetic stand-in), build features, and split by time.
 
-Every user's ratings are sorted by timestamp. The last interaction is the test
+Every user's ratings are sorted by timestamp. MovieLens users often rate many
+movies within the same second (53% of ratings share a timestamp with the one
+before), so ties are put in a fixed random order. Sorting them by movie id, or
+any other id-based rule, would leak: the held-out last item would always have
+the highest id of its group. The last interaction is the test
 target, the second-to-last is the validation target, and everything before
 that becomes training examples of the form (user, recent history, next item).
 """
@@ -18,6 +22,7 @@ GENRES = [
     "Documentary", "Drama", "Fantasy", "Film-Noir", "Horror", "Musical",
     "Mystery", "Romance", "Sci-Fi", "Thriller", "War", "Western",
 ]
+TIE_SEED = 12345  # order of same-second ratings; fixed so every run sees the same split
 GENRE_TO_ID = {g: i + 1 for i, g in enumerate(GENRES)}  # 0 is padding
 AGE_CODES = [1, 18, 25, 35, 45, 50, 56]
 N_OCCUPATIONS = 21
@@ -31,6 +36,7 @@ class Split:
     hist: np.ndarray  # (N, max_hist) item indices of earlier interactions, left-padded with 0
     targets: np.ndarray  # (N,) item index to predict
     seen: list[np.ndarray] | None = None  # per row: items to exclude when ranking (eval only)
+    later: np.ndarray | None = None  # per row: target rated strictly after the previous item (eval only)
 
 
 @dataclass
@@ -120,28 +126,32 @@ def load_dataset(
     ratings["u"] = ratings.user.map(user_to_idx)
     ratings["i"] = ratings.movie.map(movie_to_idx)
     ratings = ratings.dropna(subset=["u", "i"]).astype({"u": np.int64, "i": np.int64})
-    ratings = ratings.sort_values(["u", "ts", "i"], kind="stable")
-    u_arr, i_arr = ratings.u.to_numpy(), ratings.i.to_numpy()
+    ratings["tie"] = np.random.default_rng(TIE_SEED).random(len(ratings))
+    ratings = ratings.sort_values(["u", "ts", "tie"], kind="stable")
+    u_arr, i_arr, ts_arr = ratings.u.to_numpy(), ratings.i.to_numpy(), ratings.ts.to_numpy()
     bounds = np.flatnonzero(np.diff(u_arr)) + 1
     sequences: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(n_users + 1)]
-    for chunk_u, chunk_i in zip(np.split(u_arr, bounds), np.split(i_arr, bounds)):
+    times: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(n_users + 1)]
+    for chunk_u, chunk_i, chunk_t in zip(np.split(u_arr, bounds), np.split(i_arr, bounds), np.split(ts_arr, bounds)):
         if len(chunk_u):
             sequences[chunk_u[0]] = chunk_i
+            times[chunk_u[0]] = chunk_t
 
     # --- optional cold-start hold-out ---
     held_out = np.zeros(0, dtype=np.int64)
     is_cold = np.zeros(n_items + 1, dtype=bool)
-    split_seqs = sequences
+    split_seqs, split_times = sequences, times
     if hold_out_frac > 0:
         rng = np.random.default_rng(seed)
         rated = np.flatnonzero(np.bincount(i_arr, minlength=n_items + 1)[1:]) + 1
         held_out = np.sort(rng.choice(rated, size=max(1, round(hold_out_frac * len(rated))), replace=False))
         is_cold[held_out] = True
         split_seqs = [s[~is_cold[s]] for s in sequences]
+        split_times = [t[~is_cold[s]] for s, t in zip(sequences, times)]
 
     # --- leave-last-out split ---
     tr_u, tr_h, tr_t = [], [], []
-    ev = {"val": ([], [], [], []), "test": ([], [], [], [])}
+    ev = {"val": ([], [], [], [], []), "test": ([], [], [], [], [])}
     for u in range(1, n_users + 1):
         s = split_seqs[u]
         L = len(s)
@@ -154,7 +164,8 @@ def load_dataset(
         tr_t.append(s[:n_train])
         if L >= 3:
             for name, pos in (("val", L - 2), ("test", L - 1)):
-                eu, eh, et, es = ev[name]
+                eu, eh, et, es, el = ev[name]
+                el.append(split_times[u][pos] > split_times[u][pos - 1])
                 eu.append(u)
                 eh.append(w[pos])
                 et.append(s[pos])
@@ -167,8 +178,11 @@ def load_dataset(
     )
 
     def make_eval(name: str) -> Split:
-        eu, eh, et, es = ev[name]
-        return Split(np.array(eu, dtype=np.int64), np.stack(eh).astype(np.int32), np.array(et, dtype=np.int64), es)
+        eu, eh, et, es, el = ev[name]
+        return Split(
+            np.array(eu, dtype=np.int64), np.stack(eh).astype(np.int32), np.array(et, dtype=np.int64), es,
+            np.array(el, dtype=bool),
+        )
 
     cold = None
     if held_out.size:

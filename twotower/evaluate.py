@@ -43,6 +43,16 @@ def summarize(ranks: torch.Tensor, ks=KS) -> dict[str, float]:
     return out
 
 
+def _summarize_split(ranks: torch.Tensor, split: Split) -> dict[str, float]:
+    """Metrics over all rows, plus later_* over rows whose target was rated
+    strictly after the previous movie rather than in the same second."""
+    out = summarize(ranks)
+    if split.later is not None and split.later.any():
+        sub = summarize(ranks[torch.from_numpy(split.later)], ks=(10, 50))
+        out.update({f"later_{k}": v for k, v in sub.items()})
+    return out
+
+
 def _candidate_mask(n: int, candidates: np.ndarray | None) -> torch.Tensor | None:
     if candidates is None:
         return None
@@ -74,7 +84,7 @@ def evaluate_model(
         if not_cand is not None:
             scores[:, not_cand] = float("-inf")
         ranks.append(_ranks(scores, torch.from_numpy(split.targets[s:e]), split.seen[s:e]))
-    return summarize(torch.cat(ranks))
+    return _summarize_split(torch.cat(ranks), split)
 
 
 def evaluate_popularity(item_freq: np.ndarray, split: Split, seed: int = 0) -> dict[str, float]:
@@ -86,7 +96,7 @@ def evaluate_popularity(item_freq: np.ndarray, split: Split, seed: int = 0) -> d
         e = s + 1024
         scores = base.unsqueeze(0).expand(len(split.users[s:e]), -1)
         ranks.append(_ranks(scores, torch.from_numpy(split.targets[s:e]), split.seen[s:e]))
-    return summarize(torch.cat(ranks))
+    return _summarize_split(torch.cat(ranks), split)
 
 
 def evaluate_random(split: Split, candidates: np.ndarray, n_items: int, seed: int = 0) -> dict[str, float]:

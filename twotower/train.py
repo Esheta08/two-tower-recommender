@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -69,6 +70,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="fraction of training rows whose history is cut to its last 1..--short-hist-max movies",
     )
     p.add_argument("--short-hist-max", type=int, default=5)
+    p.add_argument("--schedule", choices=("constant", "cosine"), default="constant",
+                   help="learning rate: constant, or half an epoch of warm-up then cosine decay to zero")
+    p.add_argument("--share-item-emb", action="store_true",
+                   help="use one movie-id embedding table for both histories and the item tower")
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
@@ -95,7 +100,7 @@ def augment_batch(users: torch.Tensor, hist: torch.Tensor, args: argparse.Namesp
 
 
 def fmt(m: dict[str, float]) -> str:
-    return "  ".join(f"{k}={v:.4f}" for k, v in m.items() if k in ("recall@10", "recall@50", "ndcg@10", "mrr"))
+    return "  ".join(f"{k}={v:.4f}" for k, v in m.items() if k in ("recall@10", "recall@50", "ndcg@10", "mrr", "later_recall@10"))
 
 
 def main(argv=None) -> dict:
@@ -121,6 +126,7 @@ def main(argv=None) -> dict:
         n_users=ds.n_users, n_items=ds.n_items, emb_dim=args.emb_dim, hidden=args.hidden,
         out_dim=args.out_dim, dropout=args.dropout, id_dropout=args.id_dropout, temperature=args.temperature,
         history_encoder=args.history_encoder, max_hist=args.max_hist, user_dropout=args.user_dropout,
+        share_item_emb=args.share_item_emb,
     )
     model = TwoTowerModel(**config)
     model.set_features(ds)
@@ -136,6 +142,18 @@ def main(argv=None) -> dict:
     hist = torch.from_numpy(ds.train.hist).to(device)
     targets = torch.from_numpy(ds.train.targets).to(device)
     n = len(targets)
+
+    steps_per_epoch = max(1, n // args.batch_size)
+    total_steps, warmup = args.epochs * steps_per_epoch, max(1, steps_per_epoch // 2)
+
+    def lr_scale(step: int) -> float:
+        if args.schedule == "constant":
+            return 1.0
+        if step < warmup:
+            return (step + 1) / warmup
+        return 0.5 * (1 + math.cos(math.pi * min(1.0, (step - warmup) / max(1, total_steps - warmup))))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_scale)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -153,8 +171,10 @@ def main(argv=None) -> dict:
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            total += loss.item()
+            sched.step()
+            total += loss.detach()  # .item() here would stall the GPU every step
             steps += 1
+        total = float(total)
         val = evaluate_model(model, ds.val, device)
         history.append({"epoch": epoch, "loss": total / max(steps, 1), **val})
         print(f"epoch {epoch:2d}  loss={total / max(steps, 1):.4f}  val: {fmt(val)}  ({time.time() - t0:.1f}s)", flush=True)

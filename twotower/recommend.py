@@ -66,6 +66,11 @@ class Recommender:
         self.popularity = np.bincount(all_items, minlength=self.n_items + 1)
         self._pretty = [pretty_title(t) for t in self.meta["titles"]]
         self.model.set_up_new_user()  # for histories typed in by hand
+        # Movies with no training data are placed by genre and year alone. That is
+        # good enough to compare them with each other, but not to rank them against
+        # rated movies, so they are left out of recommendations. Search and
+        # similar_to_item() still return them.
+        self.untrained = np.flatnonzero(~self.model.item_id_known.numpy())
 
     # ---------- item lookups ----------
 
@@ -109,7 +114,7 @@ class Recommender:
         # History = the latest max_hist items, as if predicting the next one.
         hist = history_windows(np.append(seq, 0), self.meta["max_hist"])[-1].copy()
         vec = self.model.user_embedding(torch.tensor([user]), torch.from_numpy(hist)[None])
-        return self.index.search(vec[0].numpy(), k, exclude=seq)
+        return self.index.search(vec[0].numpy(), k, exclude=np.concatenate([seq, self.untrained]))
 
     def for_user(self, raw_user_id: int, k: int = 10) -> tuple[list[int], list[tuple[int, float]]]:
         """(the user's movies in time order, top-k unseen movies) for a MovieLens user."""
@@ -138,7 +143,7 @@ class Recommender:
         if any(not 1 <= i <= self.n_items for i in items):
             raise ValueError("Unknown movie ids")
         q = self.index.vectors[items].mean(0)
-        return self.index.search(q / max(float(np.linalg.norm(q)), 1e-8), k, exclude=items)
+        return self.index.search(q / max(float(np.linalg.norm(q)), 1e-8), k, exclude=[*items, *self.untrained])
 
     def similar_to_item(self, item: int, k: int = 10) -> list[tuple[int, float]]:
         if not 1 <= item <= self.n_items:
