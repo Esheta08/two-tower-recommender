@@ -35,7 +35,7 @@ vectors have the highest dot product with the user's vector.
 | `twotower/model.py` | `UserTower`, `ItemTower`, `TwoTowerModel`, in-batch softmax loss with logQ correction |
 | `twotower/train.py` | Training loop. Keeps the best epoch on validation Recall@50 and writes test metrics |
 | `twotower/evaluate.py` | Recall@K, NDCG@K, MRR over the full catalogue, plus the popularity baseline |
-| `twotower/index.py` | Nearest-neighbour search over item vectors (FAISS if installed, else NumPy) |
+| `twotower/index.py` | Exact nearest-neighbour search over item vectors: NumPy (default) or FAISS |
 | `twotower/recommend.py` | `Recommender` class and command line tool: recommendations for a user, a hand-made history, or similar movies |
 | `twotower/app.py` | Demo web app and JSON API (standard library only) |
 | `twotower/static/index.html` | The demo page: plain HTML, CSS and JavaScript, no outside libraries |
@@ -43,6 +43,7 @@ vectors have the highest dot product with the user's vector.
 | `scripts/download_movielens.py` | Downloads MovieLens-1M (about 6 MB) from GroupLens |
 | `tests/test_pipeline.py` | Encoder unit tests and end-to-end tests: train, evaluate, recommend |
 | `tests/test_app.py` | Demo API tests, including a real HTTP round trip |
+| `tests/test_index_coldstart.py` | FAISS vs NumPy, content-only vectors for unseen movies, hold-out split leakage checks |
 
 ## How it works
 
@@ -73,6 +74,20 @@ sampled negatives are used, so these numbers are harder to inflate than the
 **Serving.** After training, `train.py` runs every movie through the item tower
 and saves `artifacts/item_vectors.npy`. At request time only the user tower
 runs. Its vector is matched against the index, and seen movies are filtered out.
+
+**Movies with no training data.** 179 of the 3,883 movies have no training
+data (177 were never rated). Their id embeddings were never trained, so they
+are left out: their vectors come from genres and year alone, the same input the
+item tower sees during training when ID dropout hides a movie's id.
+
+**Index: NumPy or FAISS.** Both are exact. Checked against each other for all
+6,040 users and all 3,883 similar-movie lists, they return the same movies;
+the only differences are the order of movies with exactly equal scores. At
+this size NumPy is as fast (about 0.08 ms per query against FAISS's 0.10 ms),
+so it is the default. On macOS the pip wheels of PyTorch and faiss-cpu each
+bundle OpenMP and cannot load in one process ("OMP: Error #15"), so
+`index.py` imports FAISS only when asked for and refuses it once PyTorch is
+loaded. Run FAISS in a process without torch, fed with `item_vectors.npy`.
 
 ## Demo
 
@@ -124,7 +139,7 @@ No download? `python -m twotower.train --synthetic` runs the whole pipeline on g
 
 Useful flags: `--epochs`, `--batch-size`, `--temperature`, `--max-hist`,
 `--id-dropout`, `--history-encoder`, `--no-logq` (to measure what the correction is worth),
-and `--device`. By default training uses an NVIDIA GPU if there is one, then an
+`--hold-out-frac` (cold-start test, see Results) and `--device`. By default training uses an NVIDIA GPU if there is one, then an
 Apple-silicon GPU (`mps`), then the CPU.
 
 ## Results
@@ -171,6 +186,32 @@ The GPU is about 5× faster. The two runs differ only by random noise: with
 - The logQ correction is worth a lot. Without it, popular movies are pushed
   down too hard, and the mean model's Recall@10 drops from 0.188 to 0.111.
 
+**Movies the model has never seen.** To test whether the item tower can
+place a movie with no ratings, `--hold-out-frac 0.1` hides 371 randomly chosen
+rated movies (10%) from training entirely: from training, validation, test and
+every user's history. For each of 20,000 interactions with those movies, the
+user's vector (built from the movies they watched before it) ranks the held-out
+movies, and we record where the movie they actually watched lands.
+
+| Held-out movies, ranked among themselves | Recall@10 | Recall@50 | NDCG@10 |
+|---|---|---|---|
+| Random order | 0.028 | 0.142 | 0.013 |
+| Untrained id embedding left in | 0.268 | 0.579 | 0.141 |
+| **Content only: genres + year (default)** | **0.369** | **0.692** | **0.206** |
+| Content only, trained without ID dropout | 0.344 | 0.684 | 0.191 |
+
+- The item tower places unseen movies far better than chance: the right movie
+  is in the top 10 about **13× as often** as with a random order.
+- Dropping the untrained id embedding matters: Recall@10 rises from 0.268 to 0.369 (+38%).
+- ID dropout during training helps a little more (0.344 to 0.369), with no
+  measurable cost on normal recommendations (test Recall@10 0.285 vs 0.287,
+  within run-to-run noise).
+- These movies are ranked only against each other, so the numbers answer
+  "which of these new movies will this user pick?", not whether they should
+  beat established movies in the main list.
+- Applying the fix to the main model moved its test Recall@10 from 0.296 to
+  0.295, within noise.
+
 Sample output:
 
 ```
@@ -201,4 +242,4 @@ classics (Star Wars, The Shawshank Redemption, Schindler's List) rather than oth
 - **Longer history:** try `--max-hist 50`; the transformer may use more context well.
 - **Title text:** add a sentence-embedding of the title or plot to the item tower.
 - **Hard negatives:** add movies a user was shown but skipped, or high-scoring wrong movies.
-- **Scale:** use `faiss.IndexHNSWFlat` and recompute item vectors on a schedule.
+- **Scale:** at millions of movies, use an approximate FAISS index (`IndexHNSWFlat`) in a separate search service, and recompute item vectors on a schedule.

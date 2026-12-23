@@ -42,10 +42,24 @@ class Recommender:
         ckpt = torch.load(artifacts / "model.pt", map_location="cpu", weights_only=False)
         self.config = ckpt["config"]
         self.model = TwoTowerModel(**self.config)
-        self.model.load_state_dict(ckpt["state_dict"])
-        self.model.eval()
         self.meta = ckpt["meta"]
-        self.index = ItemIndex(np.load(artifacts / "item_vectors.npy"))
+        state = dict(ckpt["state_dict"])
+        # Checkpoints from before item_id_known existed: rebuild it from the
+        # training part of each user's history (all but the last two items),
+        # and recompute the item vectors so unseen movies use content only.
+        self.upgraded = "item_id_known" not in state
+        if self.upgraded:
+            n = len(self.meta["titles"])
+            train_items = [s[:-2] if len(s) >= 3 else s for s in self.meta["sequences"] if len(s)]
+            counts = np.bincount(np.concatenate(train_items), minlength=n) if train_items else np.zeros(n)
+            state["item_id_known"] = torch.from_numpy(counts > 0)
+        self.model.load_state_dict(state)
+        self.model.eval()
+        if self.upgraded:
+            vectors = self.model.all_item_embeddings().numpy()
+        else:
+            vectors = np.load(artifacts / "item_vectors.npy")
+        self.index = ItemIndex(vectors)
         self.user_idx = {int(r): i for i, r in enumerate(self.meta["raw_user_ids"]) if i > 0}
         self.n_items = len(self.meta["titles"]) - 1
         seqs = [s for s in self.meta["sequences"] if len(s)]

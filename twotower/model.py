@@ -124,7 +124,9 @@ class ItemTower(nn.Module):
 
     ID dropout: during training the id embedding is zeroed for a fraction of
     rows, so the tower also learns to place items from content features alone.
-    That gives sensible vectors for movies with few or no ratings.
+    At serving time, items with no training data get the same zeroed id
+    embedding (`id_known` False), so their vectors come from genres and year
+    instead of an untrained, random id embedding.
     """
 
     def __init__(self, n_items: int, emb_dim: int, hidden: list[int], out_dim: int, dropout: float, id_dropout: float):
@@ -135,8 +137,10 @@ class ItemTower(nn.Module):
         self.id_dropout = id_dropout
         self.net = mlp(emb_dim + 24, hidden, out_dim, dropout)
 
-    def forward(self, item_ids, genres, year):
+    def forward(self, item_ids, genres, year, id_known=None):
         id_e = self.item_id(item_ids)
+        if id_known is not None:
+            id_e = id_e * id_known.unsqueeze(1).to(id_e.dtype)
         if self.training and self.id_dropout > 0:
             keep = (torch.rand(id_e.shape[0], 1, device=id_e.device) >= self.id_dropout).to(id_e.dtype)
             id_e = id_e * keep
@@ -170,17 +174,22 @@ class TwoTowerModel(nn.Module):
         self.register_buffer("user_occ", torch.zeros(n_users + 1, dtype=torch.long))
         self.register_buffer("item_genres", torch.zeros(n_items + 1, MAX_GENRES, dtype=torch.long))
         self.register_buffer("item_year", torch.zeros(n_items + 1, dtype=torch.long))
+        # Which items had training data. Items without it are embedded from content only.
+        self.register_buffer("item_id_known", torch.ones(n_items + 1, dtype=torch.bool))
 
     def set_features(self, ds: Dataset) -> None:
         for name in ("user_gender", "user_age", "user_occ", "item_genres", "item_year"):
             getattr(self, name).copy_(torch.from_numpy(getattr(ds, name)))
+        self.item_id_known.copy_(torch.from_numpy(ds.item_freq > 0))
 
     def user_embedding(self, user_ids: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
         hist = hist.long()
         return self.user_tower(user_ids, self.user_gender[user_ids], self.user_age[user_ids], self.user_occ[user_ids], hist)
 
     def item_embedding(self, item_ids: torch.Tensor) -> torch.Tensor:
-        return self.item_tower(item_ids, self.item_genres[item_ids], self.item_year[item_ids])
+        return self.item_tower(
+            item_ids, self.item_genres[item_ids], self.item_year[item_ids], self.item_id_known[item_ids]
+        )
 
     @torch.no_grad()
     def all_item_embeddings(self, batch_size: int = 8192) -> torch.Tensor:

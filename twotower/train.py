@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from .data import load_dataset
-from .evaluate import evaluate_model, evaluate_popularity
+from .evaluate import evaluate_cold_start, evaluate_model, evaluate_popularity
 from .model import HISTORY_ENCODERS, TwoTowerModel, in_batch_softmax_loss
 from .synthetic import make_synthetic
 
@@ -50,6 +50,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="how the user tower summarises recent movies: average, GRU, or transformer",
     )
     p.add_argument("--no-logq", action="store_true", help="disable the logQ popularity correction")
+    p.add_argument(
+        "--hold-out-frac", type=float, default=0.0,
+        help="cold-start test: hide this fraction of movies from training, then measure how they are ranked",
+    )
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
@@ -70,7 +74,7 @@ def main(argv=None) -> dict:
         raise SystemExit(f"No ratings.dat in {data_dir}. Run: python scripts/download_movielens.py  (or pass --synthetic)")
 
     t0 = time.time()
-    ds = load_dataset(data_dir, max_hist=args.max_hist)
+    ds = load_dataset(data_dir, max_hist=args.max_hist, hold_out_frac=args.hold_out_frac, seed=args.seed)
     print(
         f"Loaded {data_dir}: {ds.n_users} users, {ds.n_items} items, "
         f"{len(ds.train.targets):,} train examples, {len(ds.val.targets)} val, {len(ds.test.targets)} test "
@@ -128,6 +132,13 @@ def main(argv=None) -> dict:
     pop = evaluate_popularity(ds.item_freq, ds.test)
     print(f"\nTest  two-tower : {fmt(test)}")
     print(f"Test  popularity: {fmt(pop)}")
+    cold = None
+    if ds.cold is not None:
+        cold = evaluate_cold_start(model, ds.cold, ds.held_out_items, device)
+        print(f"\nCold start: {cold['held_out_movies']} movies never seen in training, "
+              f"{cold['events']:,} interactions, ranked among those movies only")
+        for name in ("content_only", "random_id", "random"):
+            print(f"  {name:13s}: {fmt(cold[name])}")
 
     # Precompute item vectors for serving, and save everything recommend.py needs.
     model.eval()
@@ -148,6 +159,8 @@ def main(argv=None) -> dict:
         out / "model.pt",
     )
     metrics = {"data": str(data_dir), "args": vars(args), "history": history, "test": test, "test_popularity": pop}
+    if cold is not None:
+        metrics["cold_start"] = cold
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
     print(f"Saved model, item vectors and metrics to {out}/")
     return metrics

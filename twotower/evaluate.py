@@ -35,10 +35,26 @@ def summarize(ranks: torch.Tensor, ks=KS) -> dict[str, float]:
     return out
 
 
+def _candidate_mask(n: int, candidates: np.ndarray | None) -> torch.Tensor | None:
+    if candidates is None:
+        return None
+    mask = torch.ones(n, dtype=torch.bool)
+    mask[torch.from_numpy(np.asarray(candidates))] = False
+    return mask  # True = not a candidate
+
+
 @torch.no_grad()
-def evaluate_model(model: TwoTowerModel, split: Split, device: torch.device, batch_size: int = 1024) -> dict[str, float]:
+def evaluate_model(
+    model: TwoTowerModel,
+    split: Split,
+    device: torch.device,
+    batch_size: int = 1024,
+    candidates: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Rank each row's target among all items, or only among `candidates` if given."""
     model.eval()
     items = model.all_item_embeddings()
+    not_cand = _candidate_mask(items.shape[0], candidates)
     ranks = []
     for s in range(0, len(split.users), batch_size):
         e = s + batch_size
@@ -47,6 +63,8 @@ def evaluate_model(model: TwoTowerModel, split: Split, device: torch.device, bat
             torch.from_numpy(split.hist[s:e]).to(device),
         )
         scores = (u @ items.T).cpu()
+        if not_cand is not None:
+            scores[:, not_cand] = float("-inf")
         ranks.append(_ranks(scores, torch.from_numpy(split.targets[s:e]), split.seen[s:e]))
     return summarize(torch.cat(ranks))
 
@@ -61,3 +79,39 @@ def evaluate_popularity(item_freq: np.ndarray, split: Split, seed: int = 0) -> d
         scores = base.unsqueeze(0).expand(len(split.users[s:e]), -1)
         ranks.append(_ranks(scores, torch.from_numpy(split.targets[s:e]), split.seen[s:e]))
     return summarize(torch.cat(ranks))
+
+
+def evaluate_random(split: Split, candidates: np.ndarray, n_items: int, seed: int = 0) -> dict[str, float]:
+    """Baseline: a random order of the candidates."""
+    g = torch.Generator().manual_seed(seed)
+    not_cand = _candidate_mask(n_items + 1, candidates)
+    ranks = []
+    for s in range(0, len(split.users), 1024):
+        e = s + 1024
+        scores = torch.rand(len(split.users[s:e]), n_items + 1, generator=g, dtype=torch.float64)
+        scores[:, not_cand] = float("-inf")
+        ranks.append(_ranks(scores, torch.from_numpy(split.targets[s:e]), split.seen[s:e]))
+    return summarize(torch.cat(ranks))
+
+
+@torch.no_grad()
+def evaluate_cold_start(model: TwoTowerModel, cold: Split, held_out: np.ndarray, device: torch.device) -> dict:
+    """How well are never-seen movies ranked for the users who watched them?
+
+    Each held-out interaction is ranked among the held-out movies only (the
+    question is "which of these new movies will this user pick?"). Compared:
+      content_only - id embedding zeroed, vector from genres + year (the default)
+      random_id    - the untrained id embedding left in (what happens without the mask)
+      random       - a random order
+    """
+    n_items = model.item_year.shape[0] - 1
+    out = {"held_out_movies": int(len(held_out)), "events": int(len(cold.targets))}
+    out["content_only"] = evaluate_model(model, cold, device, candidates=held_out)
+    known = model.item_id_known.clone()
+    try:
+        model.item_id_known[torch.from_numpy(held_out).to(known.device)] = True
+        out["random_id"] = evaluate_model(model, cold, device, candidates=held_out)
+    finally:
+        model.item_id_known.copy_(known)
+    out["random"] = evaluate_random(cold, held_out, n_items)
+    return out
