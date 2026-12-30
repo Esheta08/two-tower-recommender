@@ -307,3 +307,16 @@ widely loved classics (One Flew Over the Cuckoo's Nest, Schindler's List, Star W
 - **Title text:** add a sentence-embedding of the title or plot to the item tower.
 - **Hard negatives:** add movies a user was shown but skipped, or high-scoring wrong movies.
 - **Scale:** at millions of movies, use an approximate FAISS index (`IndexHNSWFlat`) in a separate search service, and recompute item vectors on a schedule.
+
+## Data credit
+
+This project uses the [MovieLens 1M dataset](https://grouplens.org/datasets/movielens/1m/)
+from GroupLens Research at the University of Minnesota, who do not endorse this project:
+
+> F. Maxwell Harper and Joseph A. Konstan. 2015. The MovieLens Datasets: History
+> and Context. ACM Transactions on Interactive Intelligent Systems (TiiS) 5, 4,
+> Article 19 (December 2015), 19 pages. https://doi.org/10.1145/2827872
+
+The data is not included in this repository. `scripts/download_movielens.py`
+downloads it from GroupLens. Its [terms](https://files.grouplens.org/datasets/movielens/ml-1m-README.txt)
+allow research use, but not redistribution or commercial use without permission.
